@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -380,56 +379,42 @@ async fn node_latency(
     .map_err(ApiError::join)?
     .map_err(ApiError::internal)?;
     let node = node.ok_or_else(|| ApiError::not_found(format!("node {id} not found")))?;
+    if node.config.proto.as_deref() == Some("udp") {
+        return Ok(Json(NodeLatency {
+            node_id: id,
+            latency_ms: None,
+            error: Some("UDP 节点不支持 TCP 连接测试".to_owned()),
+        }));
+    }
     let ip: IpAddr = node
         .meta
         .ip
         .parse()
         .map_err(|_| ApiError::bad_request(format!("node {id} has an invalid IP")))?;
+    let port = node
+        .config
+        .remote_port
+        .ok_or_else(|| ApiError::bad_request(format!("node {id} has no remote port")))?;
 
-    let mut command = Command::new("ping");
-    command
-        .args(["-n", "-c", "1", "-W", "1"])
-        .arg(ip.to_string())
-        .kill_on_drop(true);
-    let result = timeout(Duration::from_secs(2), command.output()).await;
+    let started = Instant::now();
+    let result = timeout(
+        Duration::from_secs(2),
+        TcpStream::connect(SocketAddr::new(ip, port)),
+    )
+    .await;
     let (latency_ms, error) = match result {
-        Ok(Ok(output)) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            match parse_ping_latency(&stdout) {
-                Some(latency_ms) => (Some(latency_ms), None),
-                None => (None, Some("ping output has no latency".to_owned())),
-            }
-        }
-        Ok(Ok(output)) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = stderr
-                .lines()
-                .chain(stdout.lines())
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("ping failed");
-            (None, Some(detail.trim().to_owned()))
+        Ok(Ok(stream)) => {
+            drop(stream);
+            (Some(started.elapsed().as_secs_f64() * 1000.0), None)
         }
         Ok(Err(error)) => (None, Some(error.to_string())),
-        Err(_) => (None, Some("ping timed out".to_owned())),
+        Err(_) => (None, Some("connection timed out".to_owned())),
     };
     Ok(Json(NodeLatency {
         node_id: id,
         latency_ms,
         error,
     }))
-}
-
-fn parse_ping_latency(output: &str) -> Option<f64> {
-    output.lines().find_map(|line| {
-        let (_, tail) = line.split_once("time=")?;
-        tail.split_whitespace()
-            .next()?
-            .trim_end_matches("ms")
-            .parse()
-            .ok()
-    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2123,16 +2108,6 @@ mod tests {
         );
         assert!(choose_slot(Some(1), &used_ns, &used_records, &Instance::default()).is_err());
         assert!(choose_slot(Some(0), &used_ns, &used_records, &Instance::default()).is_err());
-    }
-
-    #[test]
-    fn parses_ping_latency() {
-        let sample = "64 bytes from 219.100.37.9: icmp_seq=1 ttl=52 time=12.3 ms";
-        assert_eq!(parse_ping_latency(sample), Some(12.3));
-        assert_eq!(
-            parse_ping_latency("1 packets transmitted, 0 received"),
-            None
-        );
     }
 
     #[test]

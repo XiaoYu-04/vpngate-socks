@@ -144,7 +144,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 | `GET /v1/pac` | 动态 PAC（需 `--pac-file`；RFC1929 启用时 409） |
 | `GET /v1/alerts?limit=100` | 最近告警（默认 100，最多 200）；配置 API token 时需认证 |
 | `GET /v1/nodes?country=JP&proto=tcp&limit=20` | 查询节点缓存 |
-| `GET /v1/nodes/{id}/latency` | 本地 ICMP Ping 节点 IP（返回 `latency_ms` 或 `error`） |
+| `GET /v1/nodes/{id}/latency` | 到节点 IP:端口的 TCP 连接耗时（返回 `latency_ms` 或 `error`） |
 | `GET /v1/tunnels` | 列出隧道与端点 |
 | `POST /v1/tunnels` | 创建隧道 |
 | `DELETE /v1/tunnels/{id}` | 停止并清理隧道 |
@@ -194,7 +194,7 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。界面为中文，页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。“VPN Gate 节点”面板从 `/v1/nodes` 加载本地缓存，支持国家/协议/排序/数量筛选；`API Ping` 是 VPN Gate 缓存值，`本地 Ping` 由服务端 `ping`（ICMP）实时检测，节点屏蔽 ICMP 时显示失败。点“测 Ping”测单行；“一键测 Ping”并发（最多 6 个）检测当前列表并汇总成功/失败数量；点“选用”会把节点 ID 填入创建表单；“新建隧道”表单支持按国家或精确节点 ID 创建（可选协议、TTL、slot），每行有“删除”按钮；写操作走同一套 `/v1` API 和 token。配置 API token 后，页面在 401 时弹窗索取令牌，存放在 `sessionStorage`（不落盘）；顶部“令牌”按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。界面为中文，页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。“VPN Gate 节点”面板从 `/v1/nodes` 加载本地缓存，支持国家/协议/排序/数量筛选；`API Ping` 是 VPN Gate 缓存值，`连接延迟` 是服务端对节点 IP:端口的 TCP 握手耗时（不是 ICMP；UDP 节点不支持）。点“测连接”测单行；“一键测连接”并发（最多 6 个）检测当前列表并汇总成功/失败数量；点“选用”会把节点 ID 填入创建表单；“新建隧道”表单支持按国家或精确节点 ID 创建（可选协议、TTL、slot），每行有“删除”按钮；写操作走同一套 `/v1` API 和 token。配置 API token 后，页面在 401 时弹窗索取令牌，存放在 `sessionStorage`（不落盘）；顶部“令牌”按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽、出口 IP 变化和 `exit_ip_mismatch`。健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测到出口 IP 时若与节点 IP 不同，发 `exit_ip_mismatch`（warning），提示节点侧可能是 NAT，不判失败；后续变化发 `exit_ip_changed`。HTTP 探测失败会回退到 443 CONNECT 健康检查。
 
@@ -268,7 +268,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 59 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、ping 输出解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
+当前 58 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
 
 ## 文档
 

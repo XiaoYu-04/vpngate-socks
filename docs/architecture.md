@@ -181,7 +181,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - `GET /dashboard` 返回中文 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
 - 页面无 CDN/外部 JS/CSS；每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，解析 Prometheus 文本并更新卡片与隧道表。
 - 展示 running/starting/stopping、黑名单、created/deleted/evicted/expired/replacements/probes/failures，以及端口、TTL、最后探测/使用和最近错误。
-- 面板可管理：“VPN Gate 节点”面板从 `/v1/nodes` 加载缓存，支持国家/协议/排序/数量筛选，`API Ping` 为缓存值，“测 Ping”调用本地 ICMP 检测，“一键测 Ping”并发检测当前列表并汇总结果，“选用”填入创建表单；“新建隧道”表单按国家或节点 ID 创建（可选协议/TTL/slot），每行“删除”确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，令牌存 `sessionStorage`，“令牌”按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
+- 面板可管理：“VPN Gate 节点”面板从 `/v1/nodes` 加载缓存，支持国家/协议/排序/数量筛选，`API Ping` 为缓存值，“连接延迟”为服务端到节点端口的 TCP 握手耗时，“测连接”测单行，“一键测连接”并发检测当前列表并汇总结果，“选用”填入创建表单；“新建隧道”表单按国家或节点 ID 创建（可选协议/TTL/slot），每行“删除”确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，令牌存 `sessionStorage`，“令牌”按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
 
 ### 告警与出口 IP
 
@@ -191,7 +191,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 首次观测到出口 IP 且与节点 IP 不同 → `exit_ip_mismatch`（warning，提示节点侧 NAT），不判失败；后续成功探测变化 → `exit_ip_changed`。换节点时清空，避免旧出口误报。
 - 每次探测成功/失败更新 `NodeScores` 的 EWMA（`alpha=0.3`，初值 0.5）；`country` 选节点和 replacement 使用该分数。仅进程内，重启丢失。
 - 告警消息在入 ring 前截断到 800 字符，日志同样使用截断后的消息。
-- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；59 个测试。
+- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；58 个测试。
 - 流量计数已实测：真实隧道经 SOCKS5 下载 200000 字节后，`rx_bytes` 226921、`tx_bytes` 11585，`/metrics` 同名 counter 与面板 RX/TX 一致；节点替换后累计值继续增长。
 
 ### 多实例隔离
@@ -201,7 +201,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 默认实例 `default` 运行目录仍为 `/run/vpngate-socks/t/<slot>`；其他实例为 `/run/vpngate-socks/instances/<name>/t/<slot>`。
 - 启动对账只扫描本实例的 slot 区间/运行目录，进程 cmdline 必须匹配本实例运行目录；因此一个实例重启不会杀另一个实例的 netns/进程。
 - API、dashboard、PAC 和指标各自属于实例自己的 HTTP 监听端口；tunnel ID 为全局 `t<slot>`。
-- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；59 个测试。
+- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；58 个测试。
 
 ## 地址与端口规划
 
