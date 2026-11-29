@@ -78,6 +78,13 @@ pub enum NodesCommand {
 
     /// Show catalog statistics
     Stats,
+
+    /// Show one cached node and its normalized OpenVPN config
+    Show {
+        /// Node ID from `nodes list` (ip:port)
+        #[arg(value_name = "NODE_ID")]
+        node_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

@@ -3,7 +3,24 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::model::{NodeRow, Stats};
+use crate::model::{Node, NodeRow, Stats};
+use crate::openvpn::NormalizedConfig;
+
+pub fn print_node(node: &Node, normalized: &NormalizedConfig) {
+    let meta = &node.meta;
+    println!("id: {}", meta.id);
+    println!("host: {}", meta.hostname);
+    println!("ip: {}", meta.ip);
+    println!("country: {} ({})", meta.country_long, meta.country_short);
+    println!("proto: {}:{}", normalized.proto, normalized.remote_port);
+    println!(
+        "score/ping/speed: {} / {} / {}",
+        meta.score, meta.ping, meta.speed
+    );
+    println!("operator: {}", meta.operator);
+    println!();
+    print!("{}", normalized.text);
+}
 
 pub fn print_nodes(rows: &[NodeRow]) {
     if rows.is_empty() {

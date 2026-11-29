@@ -1,3 +1,4 @@
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -7,6 +8,7 @@ use vpngate_socks::api;
 use vpngate_socks::cli::{Cli, Command, NodesCommand};
 use vpngate_socks::db::Db;
 use vpngate_socks::model::NodeFilter;
+use vpngate_socks::openvpn;
 use vpngate_socks::output;
 
 #[tokio::main]
@@ -61,6 +63,26 @@ async fn main() -> Result<()> {
                     .with_context(|| format!("open database {}", db_path.display()))?;
                 let stats = db.stats().context("read catalog statistics")?;
                 output::print_stats(&stats, db_path.as_path());
+            }
+            NodesCommand::Show { node_id } => {
+                let db = Db::open(db_path.as_path())
+                    .with_context(|| format!("open database {}", db_path.display()))?;
+                let node = db
+                    .get_node(&node_id)
+                    .with_context(|| format!("load node {node_id}"))?
+                    .with_context(|| format!("node {node_id} not found"))?;
+                let ip: Ipv4Addr = node
+                    .meta
+                    .ip
+                    .parse()
+                    .with_context(|| format!("node {} is not IPv4", node.meta.id))?;
+                let port = node
+                    .config
+                    .remote_port
+                    .context("node config has no remote port")?;
+                let normalized = openvpn::normalize(&node.config_b64, ip, port)
+                    .context("normalize OpenVPN config")?;
+                output::print_node(&node, &normalized);
             }
         },
     }

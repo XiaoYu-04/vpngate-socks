@@ -218,6 +218,54 @@ impl Db {
             .with_context(|| format!("read config for node {node_id}"))
     }
 
+    pub fn get_node(&self, node_id: &str) -> Result<Option<Node>> {
+        self.conn
+            .query_row(
+                "SELECT n.id, n.hostname, n.ip, n.country_long, n.country_short,
+                        n.score, n.ping, n.speed, n.num_vpn_sessions, n.uptime,
+                        n.total_users, n.total_traffic, n.log_type, n.operator, n.message,
+                        n.proto, n.remote_host, n.remote_port, n.cipher, c.config_b64
+                 FROM nodes n
+                 JOIN node_configs c ON c.node_id = n.id
+                 WHERE n.id = ?1",
+                params![node_id],
+                |row| {
+                    let meta = NodeMeta {
+                        id: row.get(0)?,
+                        hostname: row.get(1)?,
+                        ip: row.get(2)?,
+                        country_long: row.get(3)?,
+                        country_short: row.get(4)?,
+                        score: row.get(5)?,
+                        ping: row.get(6)?,
+                        speed: row.get(7)?,
+                        num_vpn_sessions: row.get(8)?,
+                        uptime: row.get(9)?,
+                        total_users: row.get(10)?,
+                        total_traffic: row.get(11)?,
+                        log_type: row.get(12)?,
+                        operator: row.get(13)?,
+                        message: row.get(14)?,
+                    };
+                    let config = ConfigMeta {
+                        proto: row.get(15)?,
+                        remote_host: row.get(16)?,
+                        remote_port: row
+                            .get::<_, Option<i64>>(17)?
+                            .and_then(|value| u16::try_from(value).ok()),
+                        cipher: row.get(18)?,
+                    };
+                    Ok(Node {
+                        meta,
+                        config,
+                        config_b64: row.get(19)?,
+                    })
+                },
+            )
+            .optional()
+            .with_context(|| format!("read node {node_id}"))
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         let total = self
             .conn
@@ -508,6 +556,18 @@ mod tests {
             db.node_config("203.0.113.9:443").unwrap().as_deref(),
             Some("cfg-203.0.113.9")
         );
+    }
+
+    #[test]
+    fn reads_single_node() {
+        let db = seeded_db();
+        let node = db.get_node("203.0.113.1:443").unwrap().unwrap();
+
+        assert_eq!(node.meta.ip, "203.0.113.1");
+        assert_eq!(node.config.proto.as_deref(), Some("tcp"));
+        assert_eq!(node.config.remote_port, Some(443));
+        assert_eq!(node.config_b64, "cfg-203.0.113.1");
+        assert!(db.get_node("missing").unwrap().is_none());
     }
 
     #[test]

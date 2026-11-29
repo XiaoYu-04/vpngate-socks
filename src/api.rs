@@ -147,7 +147,7 @@ fn parse_i64(value: &str) -> i64 {
     value.trim().parse::<i64>().unwrap_or(0)
 }
 
-fn decode_config_meta(config_b64: &str) -> Result<ConfigMeta> {
+pub fn decode_config_text(config_b64: &str) -> Result<String> {
     let cleaned: String = config_b64
         .chars()
         .filter(|character| !character.is_ascii_whitespace())
@@ -155,7 +155,11 @@ fn decode_config_meta(config_b64: &str) -> Result<ConfigMeta> {
     let bytes = STANDARD
         .decode(cleaned.as_bytes())
         .context("base64 decode")?;
-    let text = String::from_utf8_lossy(&bytes);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn decode_config_meta(config_b64: &str) -> Result<ConfigMeta> {
+    let text = decode_config_text(config_b64)?;
 
     let mut meta = ConfigMeta::default();
     let mut in_block = false;
