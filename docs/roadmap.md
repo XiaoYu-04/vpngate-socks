@@ -48,16 +48,16 @@ M1 未做（移入 M2）：
 
 - 常驻 daemon 与 HTTP API：M2 已实现。
 - 启动对账/孤儿清理：M2 已实现。
-- TTL/LRU、健康检查、systemd：M2 已实现；metrics/8 并发待做。
+- TTL/LRU、健康检查、systemd、metrics/logs：M2 已实现；8 并发待做。
 
 ## M2：控制面（进行中）
 
-目标：常驻 `serve`、最多 8 个隧道、健康检查、systemd。
+目标：常驻 `serve`、最多 8 个隧道、健康检查、systemd、metrics/logs。
 
 已实现：
 
 - [x] `serve`：axum HTTP，默认 bind `127.0.0.1:8080`
-- [x] `GET /healthz`、`GET /v1/nodes`、`GET /v1/tunnels`、`POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`
+- [x] `GET /healthz`、`GET /metrics`、`GET /v1/nodes`、`GET /v1/tunnels`、`POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`、`GET /v1/tunnels/{id}/logs`
 - [x] slot/relay 池；最多 8 个活跃；同一节点不重复活跃
 - [x] 按 `node_id` 或 `country`（可选 `proto`、`slot`）创建
 - [x] 内存 manager：starting/running/stopping；oneshot 停止信号
@@ -68,14 +68,14 @@ M1 未做（移入 M2）：
 - [x] LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay 接入更新 activity
 - [x] 启动对账：扫描 `vg*`/运行目录/`/proc`，TERM/KILL 残留进程并清理规则
 - [x] systemd unit + ambient caps + NAT 参考 chain；`LimitNOFILE=65536`；停机并行等待
-- [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理
+- [x] Prometheus `/metrics` + 每隧道 500 行日志 ring + logs API
+- [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
-- [x] 41 个测试；`cargo fmt --check`、严格 clippy
+- [x] 43 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
 - [ ] 更复杂的节点评分/EWMA、出口 IP 校验告警
-- [ ] Prometheus 指标 + 每隧道日志 ring buffer
 - [ ] 8 个隧道并发压测
 - [ ] 控制面 API 认证（v1 仍只 bind loopback，无认证）
 
@@ -89,7 +89,8 @@ M2 当前验收：
 6. 已验收：`--max-tunnels=1` 创建第二个隧道触发 LRU，新隧道复用 slot/port。
 7. 已验收：SIGKILL 服务后重启，启动对账清理残留 netns/openvpn/agent/iptables。
 8. 已验收：systemd 专用用户 + caps、启停、重启和 SIGKILL 自动重启清理。
-9. 待验收：8 隧道并发。
+9. 已验收：`/metrics` 计数和 `/v1/tunnels/{id}/logs` 尾部日志。
+10. 待验收：8 隧道并发。
 
 ## M3：增强
 

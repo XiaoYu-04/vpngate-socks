@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::db::Db;
+use crate::logbuf::{self, LogRing};
 use crate::netns::{self, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
 use crate::relay::Relay;
@@ -58,8 +59,9 @@ pub async fn up(
     netns::check_relay_port(relay_port)?;
     let config = NetnsConfig::detect(slot, node_ip, relay_port)?;
     let activity = Arc::new(AtomicI64::new(now_unix()));
+    let logs = Arc::new(LogRing::new(logbuf::LOG_CAPACITY));
 
-    let mut tunnel = Tunnel::start(config, &normalized, activity).await?;
+    let mut tunnel = Tunnel::start(config, &normalized, activity, logs).await?;
     println!("tunnel up: slot {}", tunnel.config.slot);
     println!(
         "node: {} ({}) proto {}",
@@ -92,6 +94,8 @@ pub(crate) struct Tunnel {
     agent: Option<ManagedChild>,
     relay: Option<JoinHandle<()>>,
     relay_addr: Option<SocketAddr>,
+    logs: Arc<LogRing>,
+    log_task: Option<JoinHandle<()>>,
     exit_tx: mpsc::Sender<ExitEvent>,
     exit_rx: mpsc::Receiver<ExitEvent>,
     dns: Ipv4Addr,
@@ -103,6 +107,7 @@ impl Tunnel {
         config: NetnsConfig,
         normalized: &NormalizedConfig,
         activity: Arc<AtomicI64>,
+        logs: Arc<LogRing>,
     ) -> Result<Self> {
         let dir = PathBuf::from(format!("/run/vpngate-socks/t/{}", config.slot));
         let (exit_tx, exit_rx) = mpsc::channel(4);
@@ -116,6 +121,8 @@ impl Tunnel {
             agent: None,
             relay: None,
             relay_addr: None,
+            logs,
+            log_task: None,
             exit_tx,
             exit_rx,
             dns: Ipv4Addr::new(1, 1, 1, 1),
@@ -180,6 +187,13 @@ impl Tunnel {
             .stderr(Stdio::null());
         self.openvpn =
             Some(ManagedChild::spawn(openvpn_command, "openvpn", self.exit_tx.clone()).await?);
+        self.log_task = Some(logbuf::spawn_log_pump(
+            vec![
+                ("openvpn", self.openvpn_log.clone()),
+                ("agent", self.agent_log.clone()),
+            ],
+            self.logs.clone(),
+        ));
 
         wait_for_management(&mgmt_path, &mut self.exit_rx, &self.openvpn_log).await?;
         let _ = fs::set_permissions(&mgmt_path, fs::Permissions::from_mode(0o600));
@@ -256,6 +270,10 @@ impl Tunnel {
     }
 
     pub(crate) async fn cleanup(&mut self, keep_logs: bool) {
+        if let Some(task) = self.log_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if let Some(relay) = self.relay.take() {
             relay.abort();
             let _ = relay.await;

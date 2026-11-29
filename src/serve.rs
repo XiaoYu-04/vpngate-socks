@@ -3,13 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::db::Db;
+use crate::logbuf::{self, LogRing};
 use crate::model::{Node, NodeFilter, NodeRow, SortBy};
 use crate::netns::{self, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
@@ -80,9 +81,11 @@ async fn reap_loop(manager: Arc<Manager>) {
 fn router(manager: Arc<Manager>) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/nodes", get(nodes))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
+        .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
         .with_state(AppState {
             manager,
             create_lock: Arc::new(AsyncMutex::new(())),
@@ -97,6 +100,15 @@ struct AppState {
 
 async fn health() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    let mut response = state.manager.metrics_text().into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +226,7 @@ async fn create_tunnel(
         task_id,
         reserved.slot,
         reserved.relay_port,
+        reserved.logs,
         node,
         normalized,
         activity,
@@ -224,6 +237,11 @@ async fn create_tunnel(
 
     match timeout(START_TIMEOUT, ready_rx).await {
         Ok(Ok(Ok(_endpoint))) => {
+            state
+                .manager
+                .metrics
+                .created
+                .fetch_add(1, Ordering::Relaxed);
             let dto = state
                 .manager
                 .dto(&reserved.id)
@@ -243,6 +261,30 @@ async fn list_tunnels(State(state): State<AppState>) -> Json<Vec<TunnelDto>> {
     Json(state.manager.list())
 }
 
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct LogsDto {
+    id: String,
+    lines: Vec<String>,
+}
+
+async fn tunnel_logs(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<LogsDto>, ApiError> {
+    let limit = query.limit.unwrap_or(200).clamp(1, logbuf::LOG_CAPACITY);
+    let lines = state
+        .manager
+        .log_lines(&id, limit)
+        .ok_or_else(|| ApiError::not_found(format!("tunnel {id} not found")))?;
+    Ok(Json(LogsDto { id, lines }))
+}
+
 async fn delete_tunnel(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -256,6 +298,11 @@ async fn delete_tunnel(
     if timeout(STOP_TIMEOUT, finished).await.is_err() {
         return Err(ApiError::timeout("tunnel stop timed out"));
     }
+    state
+        .manager
+        .metrics
+        .deleted
+        .fetch_add(1, Ordering::Relaxed);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -299,7 +346,19 @@ fn load_node(
 struct Manager {
     db_path: PathBuf,
     max_tunnels: usize,
+    metrics: Metrics,
     state: Mutex<ManagerState>,
+}
+
+#[derive(Default)]
+struct Metrics {
+    created: AtomicU64,
+    deleted: AtomicU64,
+    evicted: AtomicU64,
+    expired: AtomicU64,
+    replacements: AtomicU64,
+    probes: AtomicU64,
+    probe_failures: AtomicU64,
 }
 
 struct ManagerState {
@@ -324,6 +383,7 @@ struct TunnelRecord {
     health_failures: u32,
     last_probe_at: Option<i64>,
     last_error: Option<String>,
+    logs: Arc<LogRing>,
     shutdown: Option<watch::Sender<bool>>,
     finished: Option<oneshot::Receiver<()>>,
 }
@@ -395,6 +455,7 @@ struct Reserved {
     id: String,
     slot: u8,
     relay_port: u16,
+    logs: Arc<LogRing>,
 }
 
 impl Manager {
@@ -402,6 +463,7 @@ impl Manager {
         Self {
             db_path,
             max_tunnels,
+            metrics: Metrics::default(),
             state: Mutex::new(ManagerState {
                 tunnels: HashMap::new(),
                 blacklist: HashMap::new(),
@@ -457,6 +519,7 @@ impl Manager {
             Ok(Err(error)) => return Err(ApiError::internal(error)),
             Err(_) => return Err(ApiError::timeout("LRU eviction timed out")),
         }
+        self.metrics.evicted.fetch_add(1, Ordering::Relaxed);
         tracing::info!(tunnel = %id, "evicted LRU tunnel");
         Ok(())
     }
@@ -499,6 +562,7 @@ impl Manager {
         let id = format!("t{slot}");
         let direct = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, slot, 2)), 1080);
         let created_at = now_unix();
+        let logs = Arc::new(LogRing::new(logbuf::LOG_CAPACITY));
         state.tunnels.insert(
             id.clone(),
             TunnelRecord {
@@ -518,6 +582,7 @@ impl Manager {
                 health_failures: 0,
                 last_probe_at: None,
                 last_error: None,
+                logs: logs.clone(),
                 shutdown: Some(shutdown),
                 finished: Some(finished),
             },
@@ -527,6 +592,7 @@ impl Manager {
             id,
             slot,
             relay_port,
+            logs,
         })
     }
 
@@ -568,6 +634,10 @@ impl Manager {
     }
 
     fn note_probe(&self, id: &str, ok: bool, error: Option<String>) {
+        self.metrics.probes.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            self.metrics.probe_failures.fetch_add(1, Ordering::Relaxed);
+        }
         let mut state = self.lock();
         if let Some(record) = state.tunnels.get_mut(id) {
             record.health_failures = if ok {
@@ -689,6 +759,90 @@ impl Manager {
         state.tunnels.get(id).map(TunnelDto::from)
     }
 
+    fn log_lines(&self, id: &str, limit: usize) -> Option<Vec<String>> {
+        let state = self.lock();
+        state
+            .tunnels
+            .get(id)
+            .map(|record| record.logs.snapshot(limit))
+    }
+
+    fn metrics_text(&self) -> String {
+        let blacklisted = self.blacklist_snapshot().len();
+        let (starting, running, stopping) = {
+            let state = self.lock();
+            let mut starting = 0;
+            let mut running = 0;
+            let mut stopping = 0;
+            for record in state.tunnels.values() {
+                match record.state {
+                    TunnelState::Starting => starting += 1,
+                    TunnelState::Running => running += 1,
+                    TunnelState::Stopping => stopping += 1,
+                }
+            }
+            (starting, running, stopping)
+        };
+
+        let mut out = String::new();
+        out.push_str("# HELP vpngate_socks_tunnels Current tunnels by state\n");
+        out.push_str("# TYPE vpngate_socks_tunnels gauge\n");
+        out.push_str(&format!(
+            "vpngate_socks_tunnels{{state=\"starting\"}} {starting}\n"
+        ));
+        out.push_str(&format!(
+            "vpngate_socks_tunnels{{state=\"running\"}} {running}\n"
+        ));
+        out.push_str(&format!(
+            "vpngate_socks_tunnels{{state=\"stopping\"}} {stopping}\n"
+        ));
+        out.push_str("# HELP vpngate_socks_blacklisted_nodes Nodes in the health blacklist\n");
+        out.push_str("# TYPE vpngate_socks_blacklisted_nodes gauge\n");
+        out.push_str(&format!("vpngate_socks_blacklisted_nodes {blacklisted}\n"));
+        for (name, help, value) in [
+            (
+                "vpngate_socks_tunnels_created_total",
+                "Tunnels successfully created",
+                self.metrics.created.load(Ordering::Relaxed),
+            ),
+            (
+                "vpngate_socks_tunnels_deleted_total",
+                "Tunnels explicitly deleted",
+                self.metrics.deleted.load(Ordering::Relaxed),
+            ),
+            (
+                "vpngate_socks_tunnels_evicted_total",
+                "Tunnels evicted by LRU",
+                self.metrics.evicted.load(Ordering::Relaxed),
+            ),
+            (
+                "vpngate_socks_tunnels_expired_total",
+                "Tunnels stopped by TTL",
+                self.metrics.expired.load(Ordering::Relaxed),
+            ),
+            (
+                "vpngate_socks_tunnel_replacements_total",
+                "Tunnels rebuilt on a replacement node",
+                self.metrics.replacements.load(Ordering::Relaxed),
+            ),
+            (
+                "vpngate_socks_health_probes_total",
+                "Health probes attempted",
+                self.metrics.probes.load(Ordering::Relaxed),
+            ),
+            (
+                "vpngate_socks_health_probe_failures_total",
+                "Health probes that failed",
+                self.metrics.probe_failures.load(Ordering::Relaxed),
+            ),
+        ] {
+            out.push_str(&format!("# HELP {name} {help}\n"));
+            out.push_str(&format!("# TYPE {name} counter\n"));
+            out.push_str(&format!("{name} {value}\n"));
+        }
+        out
+    }
+
     fn active_node_ids(&self) -> HashSet<String> {
         let state = self.lock();
         state
@@ -728,6 +882,7 @@ impl Manager {
             tracing::info!(tunnel = %id, "tunnel TTL expired");
             let _ = shutdown.send(true);
             let _ = timeout(STOP_TIMEOUT, finished).await;
+            self.metrics.expired.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -773,6 +928,7 @@ async fn supervise(
     id: String,
     slot: u8,
     relay_port: u16,
+    logs: Arc<LogRing>,
     mut node: Node,
     mut normalized: NormalizedConfig,
     activity: Arc<AtomicI64>,
@@ -811,7 +967,7 @@ async fn supervise(
             }
         };
 
-        match Tunnel::start(config, &normalized, activity.clone()).await {
+        match Tunnel::start(config, &normalized, activity.clone(), logs.clone()).await {
             Ok(mut tunnel) => {
                 if *stop_rx.borrow() {
                     if let Some(sender) = ready_tx.take() {
@@ -918,6 +1074,7 @@ async fn replacement_for(
                 tracing::warn!(tunnel = %id, %error, "tunnel disappeared before replacement");
                 return None;
             }
+            manager.metrics.replacements.fetch_add(1, Ordering::Relaxed);
             tracing::info!(
                 tunnel = %id,
                 old = %node.meta.id,

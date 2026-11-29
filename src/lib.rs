@@ -7,6 +7,7 @@
 pub mod api;
 pub mod cli;
 pub mod db;
+pub mod logbuf;
 pub mod model;
 pub mod netns;
 pub mod openvpn;
