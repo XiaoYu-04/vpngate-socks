@@ -5,7 +5,7 @@
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA/API 认证待做。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC 和节点预热已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热和指标面板已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台。
 
 ## 状态
 
@@ -14,7 +14,7 @@
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
 | M2 | 控制面、8 隧道池、健康检查、systemd | 核心完成：serve/CRUD/池/TTL/健康/LRU/对账/metrics/logs/unit/8 并发 |
-| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板 | 进行中：UDP/RFC1929/PAC/预热已完成 |
+| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板 | 进行中：UDP/RFC1929/PAC/预热/面板已完成 |
 
 M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。EWMA 评分和 API 认证在 M2/M3 后续。
 
@@ -136,6 +136,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 
 | 方法/路径 | 说明 |
 |---|---|
+| `GET /dashboard` | 实时 HTML 控制台（`/` 307 重定向到此处） |
 | `GET /healthz` | 健康检查 |
 | `GET /metrics` | Prometheus 文本指标 |
 | `GET /v1/pac` | 动态 PAC（需 `--pac-file`；RFC1929 启用时 409） |
@@ -175,6 +176,8 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 未匹配域名走 `default`（`DIRECT` 或 tunnel id）；规则目标不在 running 状态时返回不可用代理（fail closed），不会回落直连。启用 RFC1929 时 PAC 端点返回 409，避免把无认证 SOCKS5 暴露给浏览器。
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
+
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels` 与 `/metrics`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数，以及隧道端口、TTL 和错误。面板只读且无认证，默认只 bind loopback。
 
 ### `tunnel up <NODE_ID>`
 

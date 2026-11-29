@@ -276,7 +276,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC 与预热（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热与面板（已实现）
 
 客户端流程：
 
@@ -344,6 +344,19 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 - 预热隧道是普通隧道，可通过 `GET /v1/tunnels` 或 PAC 使用；TTL、健康检查、DELETE 一致。
 - 可通过 `VPNGATE_SOCKS_PREWARM` / `VPNGATE_SOCKS_PREWARM_COUNTRIES` 注入 systemd `service.env`。
 
+### 指标面板
+
+浏览器打开：
+
+```text
+http://127.0.0.1:8080/dashboard
+```
+
+- `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
+- 每 5 秒拉取 `/v1/tunnels` 和 `/metrics`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/探测计数。
+- 隧道表显示节点、国家、SOCKS5/直连端口、TTL、健康失败、最后探测/使用和最近错误。
+- 只读、无认证；依赖 API 只 bind loopback。浏览器控制台已实测无 JS 错误。
+
 限制：
 
 - 只支持 IPv4 UDP 目标；IPv6 UDP 目标会被丢弃。
@@ -360,6 +373,7 @@ M3 已验收：
 - RFC1929：无认证/错误密码被拒绝，正确密码完成 TCP 和 UDP；`serve` 健康探测 2 次成功、0 失败，无节点误换。
 - PAC：无活动隧道时规则 fail-closed；创建 t1/t2 后动态返回 20001/20002；auth+PAC 返回 409。
 - 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
+- 面板：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；无 JS/console 错误。
 
 ## 观测（M2 已实现）
 
@@ -378,7 +392,7 @@ M3 已验收：
 ## 安全清单
 
 - M1/M2/M3 relay（TCP+UDP）和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
-- SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用认证时禁用。HTTP API 无认证。不要暴露到 LAN/公网；需要暴露时先加 API 认证和防火墙。
+- SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用认证时禁用。HTTP API 和 `/dashboard` 无认证。不要暴露到 LAN/公网；需要暴露时先加 API 认证和防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - 只给服务 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`，不要给完整 root；配置/密钥文件 `0600`。

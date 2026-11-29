@@ -98,7 +98,8 @@ M2 当前验收：
 - [x] RFC1929 用户名/密码认证：credentials 文件、method 0x02、TCP/UDP/健康探测共用；已实测
 - [x] PAC：JSON 域名后缀 → tunnel id，`GET /v1/pac` 动态生成，未运行目标 fail-closed；auth 时 409
 - [x] 节点预热：启动后 top-N 国家各建一个隧道，最多 3 节点重试，不驱逐已有隧道
-- [ ] 指标面板 / 告警
+- [x] 指标面板：`/dashboard` 自包含 HTML，5 秒刷新隧道与 Prometheus 计数器
+- [ ] 告警（出口 IP 变化、连续失败、容量）
 - [ ] 多实例隔离（独立地址池/端口/NAT chain）
 
 ## v1 非目标

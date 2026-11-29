@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, StatusCode, header::CACHE_CONTROL, header::CONTENT_TYPE};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ const HEALTH_FAILURE_THRESHOLD: u32 = 2;
 const MAX_REPLACEMENTS: u32 = 3;
 const PREWARM_ATTEMPTS: u32 = 3;
 const BLACKLIST_TTL_SECS: i64 = 600;
+const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
 type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>);
 
@@ -155,6 +156,8 @@ async fn reap_loop(manager: Arc<Manager>) {
 
 fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(root))
+        .route("/dashboard", get(dashboard))
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/pac", get(pac_script))
@@ -172,6 +175,18 @@ struct AppState {
     auth_file: Option<PathBuf>,
     credentials: Option<Arc<Credentials>>,
     pac: Option<Arc<PacConfig>>,
+}
+
+async fn root() -> Redirect {
+    Redirect::temporary("/dashboard")
+}
+
+async fn dashboard() -> Response {
+    let mut response = Html(DASHBOARD).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn health() -> Json<serde_json::Value> {
