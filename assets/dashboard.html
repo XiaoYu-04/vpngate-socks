@@ -204,13 +204,6 @@
     <article class="card starting"><span class="label">启动中</span><strong id="metric-starting" class="value">—</strong><span class="hint">握手 / 初始化</span></article>
     <article class="card stopping"><span class="label">停止中</span><strong id="metric-stopping" class="value">—</strong><span class="hint">清理 netns</span></article>
     <article class="card blacklist"><span class="label">黑名单</span><strong id="metric-blacklisted" class="value">—</strong><span class="hint">异常节点</span></article>
-    <article class="card"><span class="label">已创建</span><strong id="metric-created" class="value">—</strong><span class="hint">累计</span></article>
-    <article class="card"><span class="label">已删除</span><strong id="metric-deleted" class="value">—</strong><span class="hint">显式 DELETE</span></article>
-    <article class="card"><span class="label">LRU 淘汰</span><strong id="metric-evicted" class="value">—</strong><span class="hint">容量压力</span></article>
-    <article class="card"><span class="label">TTL 过期</span><strong id="metric-expired" class="value">—</strong><span class="hint">自动回收</span></article>
-    <article class="card"><span class="label">换节点</span><strong id="metric-replacements" class="value">—</strong><span class="hint">健康故障切换</span></article>
-    <article class="card"><span class="label">健康探测</span><strong id="metric-probes" class="value">—</strong><span class="hint">累计</span></article>
-    <article class="card"><span class="label">探测失败</span><strong id="metric-probe-failures" class="value">—</strong><span class="hint">累计</span></article>
     <article class="card"><span class="label">告警</span><strong id="metric-alerts" class="value">—</strong><span class="hint">内存历史</span></article>
   </section>
 
@@ -735,13 +728,6 @@ function renderMetrics(metrics, tunnels) {
   setMetric("metric-starting", starting ?? states.starting);
   setMetric("metric-stopping", stopping ?? states.stopping);
   setMetric("metric-blacklisted", metricValue(metrics, "vpngate_socks_blacklisted_nodes") ?? 0);
-  setMetric("metric-created", metricValue(metrics, "vpngate_socks_tunnels_created_total") ?? 0);
-  setMetric("metric-deleted", metricValue(metrics, "vpngate_socks_tunnels_deleted_total") ?? 0);
-  setMetric("metric-evicted", metricValue(metrics, "vpngate_socks_tunnels_evicted_total") ?? 0);
-  setMetric("metric-expired", metricValue(metrics, "vpngate_socks_tunnels_expired_total") ?? 0);
-  setMetric("metric-replacements", metricValue(metrics, "vpngate_socks_tunnel_replacements_total") ?? 0);
-  setMetric("metric-probes", metricValue(metrics, "vpngate_socks_health_probes_total") ?? 0);
-  setMetric("metric-probe-failures", metricValue(metrics, "vpngate_socks_health_probe_failures_total") ?? 0);
   setMetric("metric-alerts", metricValue(metrics, "vpngate_socks_alerts_total") ?? 0);
 }
 

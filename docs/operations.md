@@ -396,7 +396,7 @@ http://127.0.0.1:8080/dashboard
 ```
 
 - `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
-- 每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/探测计数。
+- 每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`；顶部只显示运行/启动/停止、黑名单和告警，其他计数在 `/metrics`。
 - 隧道表显示节点、国家、SOCKS5/直连端口、TTL、健康失败、最后探测/使用和最近错误。
 - “VPN Gate 节点”面板从 `/v1/nodes` 加载本地缓存，支持按国家、协议、API Score/Ping/Speed 排序和 20/50/100 数量筛选；`API Ping` 是缓存值，`连接延迟` 是服务端对节点 IP:端口的 TCP 握手耗时（不是 ICMP；UDP 节点不支持）。每行“测连接”测单行；表单里的“一键测连接”检测当前列表，最多 6 个并发，结束后显示成功/失败数量；连接失败时显示“失败”，悬停可看原因；右上角“测 VPN Gate”测试本服务器到 `https://www.vpngate.net/api/iphone/` 的 HTTPS 首字节耗时（含 DNS/TCP/TLS）并显示 HTTP 状态；“选用”会切换到节点模式并填入节点 ID。节点列表不会每 5 秒自动刷新，需要点“刷新列表”。
 - “新建隧道”表单支持按国家或精确节点 ID 创建，可选 `proto`、`ttl_sec`、`slot`；每行“删除”按钮先确认再调用 `DELETE /v1/tunnels/{id}`。写操作与 JSON API 共用可选 bearer token；无 token 时任何能访问 loopback dashboard 的人都能管理隧道。
