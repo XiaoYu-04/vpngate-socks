@@ -174,7 +174,7 @@ curl -sS http://127.0.0.1:8080/healthz
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`LimitNOFILE=65536`。
 - `KillMode=mixed`：systemd 只向主进程发 SIGTERM，服务并行停止所有隧道；`TimeoutStopSec=45`。
 - `Restart=on-failure`、`RestartSec=2`。
-- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`。
+- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE` 和/或 `VPNGATE_SOCKS_PAC_FILE`。
 
 验证：
 
@@ -276,7 +276,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE 与 RFC1929（已实现）
+## M3：UDP ASSOCIATE、RFC1929 与 PAC（已实现）
 
 客户端流程：
 
@@ -299,6 +299,36 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - `serve` 启动时校验文件，并把同一路径传给每个 agent；健康探测会先认证，避免认证启用后误判不健康。
 - `tunnel up` 和 `serve` 都支持；HTTP API 仍无认证。
 
+### PAC
+
+`serve --pac-file PATH`（或 `VPNGATE_SOCKS_PAC_FILE`）使用如下 JSON：
+
+```json
+{
+  "default": "DIRECT",
+  "rules": [
+    {"domain": "*.example.com", "tunnel": "t1"},
+    {"domain": "netflix.com", "tunnel": "t2"}
+  ]
+}
+```
+
+- `GET /v1/pac` 返回 `application/x-ns-proxy-autoconfig`，每次请求从 running 隧道取 `127.0.0.1:2000N`。
+- 域名先精确匹配，再匹配子域；`*.example.com` 等同 `example.com`。
+- 规则目标或默认 tunnel 不在 running 时返回 `SOCKS5 127.0.0.1:1`，fail closed，不回退 DIRECT。
+- 未匹配域名按 `default`；默认可以是 `DIRECT` 或 tunnel id。
+- 启用 RFC1929 时 `/v1/pac` 返回 409；PAC 不支持安全携带凭据。
+- 浏览器 PAC URL：`http://127.0.0.1:8080/v1/pac`。规则文件变更需重启 `serve`。
+
+systemd 可在 `/etc/vpngate-socks/service.env` 同时配置：
+
+```bash
+VPNGATE_SOCKS_AUTH_FILE=/etc/vpngate-socks/socks.auth
+VPNGATE_SOCKS_PAC_FILE=/etc/vpngate-socks/pac.json
+```
+
+注意：同时启用认证时 PAC 会返回 409；需要 PAC 时不要设置 auth file。
+
 限制：
 
 - 只支持 IPv4 UDP 目标；IPv6 UDP 目标会被丢弃。
@@ -313,6 +343,7 @@ M3 已验收：
 - 关闭 TCP 控制连接后 UDP 关联释放；无 netns/进程/iptables 残留。
 - agent 日志（debug）显示 `UDP ASSOCIATE opened`、`UDP target send`、`UDP target reply`。
 - RFC1929：无认证/错误密码被拒绝，正确密码完成 TCP 和 UDP；`serve` 健康探测 2 次成功、0 失败，无节点误换。
+- PAC：无活动隧道时规则 fail-closed；创建 t1/t2 后动态返回 20001/20002；auth+PAC 返回 409。
 
 ## 观测（M2 已实现）
 
@@ -331,7 +362,7 @@ M3 已验收：
 ## 安全清单
 
 - M1/M2/M3 relay（TCP+UDP）和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
-- SOCKS5 可启用 RFC1929；HTTP API 无认证。不要暴露到 LAN/公网；需要暴露时先加 API 认证和防火墙。
+- SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用认证时禁用。HTTP API 无认证。不要暴露到 LAN/公网；需要暴露时先加 API 认证和防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - 只给服务 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`，不要给完整 root；配置/密钥文件 `0600`。

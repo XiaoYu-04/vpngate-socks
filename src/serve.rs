@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode, header::CACHE_CONTROL, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -26,6 +26,7 @@ use crate::logbuf::{self, LogRing};
 use crate::model::{Node, NodeFilter, NodeRow, SortBy};
 use crate::netns::{self, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
+use crate::pac::PacConfig;
 use crate::shutdown;
 use crate::socks5::{self, Credentials};
 use crate::tunnel::Tunnel;
@@ -46,6 +47,7 @@ pub async fn run(
     listen: SocketAddr,
     max_tunnels: usize,
     auth_file: Option<PathBuf>,
+    pac_file: Option<PathBuf>,
 ) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
@@ -56,6 +58,12 @@ pub async fn run(
         .transpose()
         .context("load SOCKS5 auth file")?
         .map(Arc::new);
+    let pac = pac_file
+        .as_deref()
+        .map(PacConfig::load)
+        .transpose()
+        .context("load PAC rules")?
+        .map(Arc::new);
 
     match netns::reconcile_stale() {
         Ok(0) => {}
@@ -64,7 +72,7 @@ pub async fn run(
     }
 
     let manager = Arc::new(Manager::new(db_path.to_path_buf(), max_tunnels));
-    let app = router(manager.clone(), auth_file, credentials);
+    let app = router(manager.clone(), auth_file, credentials, pac);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind HTTP listener on {listen}"))?;
@@ -94,10 +102,12 @@ fn router(
     manager: Arc<Manager>,
     auth_file: Option<PathBuf>,
     credentials: Option<Arc<Credentials>>,
+    pac: Option<Arc<PacConfig>>,
 ) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
+        .route("/v1/pac", get(pac_script))
         .route("/v1/nodes", get(nodes))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
@@ -107,6 +117,7 @@ fn router(
             create_lock: Arc::new(AsyncMutex::new(())),
             auth_file,
             credentials,
+            pac,
         })
 }
 
@@ -116,10 +127,32 @@ struct AppState {
     create_lock: Arc<AsyncMutex<()>>,
     auth_file: Option<PathBuf>,
     credentials: Option<Arc<Credentials>>,
+    pac: Option<Arc<PacConfig>>,
 }
 
 async fn health() -> Json<serde_json::Value> {
     Json(json!({"status": "ok"}))
+}
+
+async fn pac_script(State(state): State<AppState>) -> Result<Response, ApiError> {
+    if state.credentials.is_some() {
+        return Err(ApiError::conflict(
+            "PAC is unavailable when RFC1929 authentication is enabled",
+        ));
+    }
+    let config = state
+        .pac
+        .as_ref()
+        .ok_or_else(|| ApiError::conflict("PAC rules are not configured; use --pac-file"))?;
+    let mut response = config.render(&state.manager.endpoints()).into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ns-proxy-autoconfig"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
@@ -781,6 +814,16 @@ impl Manager {
     fn dto(&self, id: &str) -> Option<TunnelDto> {
         let state = self.lock();
         state.tunnels.get(id).map(TunnelDto::from)
+    }
+
+    fn endpoints(&self) -> HashMap<String, SocketAddr> {
+        let state = self.lock();
+        state
+            .tunnels
+            .iter()
+            .filter(|(_, record)| record.state == TunnelState::Running)
+            .filter_map(|(id, record)| record.endpoint.map(|endpoint| (id.clone(), endpoint)))
+            .collect()
     }
 
     fn log_lines(&self, id: &str, limit: usize) -> Option<Vec<String>> {

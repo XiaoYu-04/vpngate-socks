@@ -92,9 +92,10 @@ async fn main() -> Result<()> {
             listen,
             max_tunnels,
             auth_file,
+            pac_file,
         } => {
             let listen: SocketAddr = listen.parse().context("parse --listen")?;
-            serve::run(db_path.as_path(), listen, max_tunnels, auth_file).await?;
+            serve::run(db_path.as_path(), listen, max_tunnels, auth_file, pac_file).await?;
         }
         Command::Tunnel { command } => match command {
             TunnelCommand::Up {

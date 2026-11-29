@@ -13,6 +13,7 @@ pub mod model;
 pub mod netns;
 pub mod openvpn;
 pub mod output;
+pub mod pac;
 pub mod relay;
 pub mod serve;
 pub mod shutdown;

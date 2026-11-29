@@ -5,7 +5,7 @@
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA/API 认证待做。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）和 RFC1929 用户名/密码认证已实现。认证通过 0600/0640 credentials 文件启用，UDP/TCP 和健康探测共用；PAC 待做。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929 用户名/密码认证和动态 PAC 已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口。
 
 ## 状态
 
@@ -14,7 +14,7 @@
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
 | M2 | 控制面、8 隧道池、健康检查、systemd | 核心完成：serve/CRUD/池/TTL/健康/LRU/对账/metrics/logs/unit/8 并发 |
-| M3 | UDP ASSOCIATE、RFC1929、PAC、面板 | 进行中：IPv4 UDP + RFC1929 已完成 |
+| M3 | UDP ASSOCIATE、RFC1929、PAC、面板 | 进行中：UDP/RFC1929/PAC 已完成 |
 
 M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。EWMA 评分和 API 认证在 M2/M3 后续。
 
@@ -127,6 +127,8 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 |---|---|
 | `--listen ADDR` | 默认 `127.0.0.1:8080` |
 | `--max-tunnels N` | 1..8，默认 8 |
+| `--auth-file PATH` | 可选 RFC1929 credentials；也可用 `VPNGATE_SOCKS_AUTH_FILE` |
+| `--pac-file PATH` | 可选 PAC 规则 JSON；也可用 `VPNGATE_SOCKS_PAC_FILE` |
 
 已实现端点：
 
@@ -134,6 +136,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 |---|---|
 | `GET /healthz` | 健康检查 |
 | `GET /metrics` | Prometheus 文本指标 |
+| `GET /v1/pac` | 动态 PAC（需 `--pac-file`；RFC1929 启用时 409） |
 | `GET /v1/nodes?country=JP&proto=tcp&limit=20` | 查询节点缓存 |
 | `GET /v1/tunnels` | 列出隧道与端点 |
 | `POST /v1/tunnels` | 创建隧道 |
@@ -151,6 +154,23 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 UDP ASSOCIATE 使用同一 SOCKS5 端口：TCP 控制连接发 `CMD=3`，回复的 `BND.ADDR:BND.PORT` 就是 `127.0.0.1:2000N`；客户端随后把带 SOCKS5 UDP 头的报文发到该 UDP 端口。v1 支持 IPv4、要求 `FRAG=0`，每个隧道同时只支持一个 UDP 关联。
 
 可选 RFC1929：credentials 文件格式为单行 `username:password`（UTF-8，密码可含冒号，各不超过 255 字节）；`tunnel up`/`serve` 用 `--auth-file PATH` 或 `VPNGATE_SOCKS_AUTH_FILE` 启用，客户端用 SOCKS5 username/password。启用后健康探测也会认证，HTTP API 本身仍未认证。
+
+PAC 规则文件把域名后缀映射到 tunnel id，`GET /v1/pac` 每次按当前 running 隧道端口生成脚本：
+
+```json
+{"default":"DIRECT","rules":[
+  {"domain":"*.example.com","tunnel":"t1"},
+  {"domain":"netflix.com","tunnel":"t2"}
+]}
+```
+
+```bash
+sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
+  serve --pac-file /etc/vpngate-socks/pac.json
+# 浏览器 PAC URL: http://127.0.0.1:8080/v1/pac
+```
+
+未匹配域名走 `default`（`DIRECT` 或 tunnel id）；规则目标不在 running 状态时返回不可用代理（fail closed），不会回落直连。启用 RFC1929 时 PAC 端点返回 409，避免把无认证 SOCKS5 暴露给浏览器。
 
 ### `tunnel up <NODE_ID>`
 
@@ -209,7 +229,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 46 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
+当前 49 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
 
 ## 文档
 

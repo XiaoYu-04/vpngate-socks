@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE 和 RFC1929 已实现。EWMA 评分、出口 IP 告警、API 认证和 PAC 待做。
+本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929 和 PAC 已实现。EWMA 评分、出口 IP 告警和 API 认证待做。
 
 ## 目标与非目标
 
@@ -33,7 +33,7 @@ v1 非目标：
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发，不预热 | 先验证稳定性；M2 按需创建，TTL/LRU 回收 |
-| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929 | UDP/认证已实现；PAC 后置 |
+| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC | UDP/认证/PAC 已实现 |
 
 ## M0：节点目录
 
@@ -123,7 +123,7 @@ flowchart LR
 
 M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在；RFC1929 在建链前完成。
 
-## M3：UDP ASSOCIATE 与 RFC1929（已实现）
+## M3：UDP ASSOCIATE、RFC1929 与 PAC（已实现）
 
 ### UDP ASSOCIATE
 
@@ -144,6 +144,15 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - HTTP API 仍未认证；只 bind `127.0.0.1`。
 
 已实测：无认证客户端被拒绝、错误密码返回 `[1,1]`、正确密码完成 TCP CONNECT 和 UDP DNS、`/metrics` 探测 2 次失败 0 次。
+
+### PAC
+
+- `serve --pac-file PATH`（或 `VPNGATE_SOCKS_PAC_FILE`）加载 JSON：`default` 为 `DIRECT`/tunnel id，`rules[]` 把域名后缀映射到 tunnel id。
+- `GET /v1/pac` 每次从当前 running 隧道生成 `FindProxyForURL`；`Content-Type: application/x-ns-proxy-autoconfig`、`Cache-Control: no-store`。
+- 规则先用精确 host 匹配，再用 `dnsDomainIs(host, ".suffix")`；域名小写，支持 `*.example.com` 写法。
+- 规则目标或默认 tunnel 不在 running 时返回 `SOCKS5 127.0.0.1:1`（fail closed），不回落直连；未匹配且 default=DIRECT 才直连。
+- RFC1929 启用时 PAC 返回 409：PAC 无法安全携带凭据，避免把无认证 SOCKS5 暴露给浏览器。
+- 已实测：空规则下目标全部 fail-closed；创建 t1/t2 后动态变为 20001/20002；auth+PAC 返回 409。
 
 ## 地址与端口规划
 
@@ -220,6 +229,7 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 ```text
 GET    /healthz
 GET    /metrics
+GET    /v1/pac
 GET    /v1/nodes?country=JP&proto=tcp&limit=20
 GET    /v1/tunnels
 POST   /v1/tunnels        {node_id? | country?, proto?, slot?, ttl_sec?}
@@ -337,6 +347,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - 支持 SOCKS5 CONNECT（TCP）、IPv4 UDP ASSOCIATE 和可选 RFC1929；HTTP API 无认证。
 - UDP 不支持 `FRAG!=0`、IPv6 目标；每个隧道同一时间一个 UDP association。
+- PAC 只支持 SOCKS5 代理串，不支持在 PAC 中携带 RFC1929 凭据；因此启用认证时 PAC 端点禁用。
 - 无预热；首次连接延迟高。
 - 8 并发已实测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。

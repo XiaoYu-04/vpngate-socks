@@ -48,6 +48,10 @@ pub enum Command {
         /// Optional RFC1929 credentials file (username:password)
         #[arg(long, env = "VPNGATE_SOCKS_AUTH_FILE", value_name = "PATH")]
         auth_file: Option<PathBuf>,
+
+        /// Optional PAC rules JSON (domain suffix to tunnel id)
+        #[arg(long, env = "VPNGATE_SOCKS_PAC_FILE", value_name = "PATH")]
+        pac_file: Option<PathBuf>,
     },
 
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint
