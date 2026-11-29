@@ -10,3 +10,5 @@ pub mod db;
 pub mod model;
 pub mod openvpn;
 pub mod output;
+pub mod relay;
+pub mod socks5;

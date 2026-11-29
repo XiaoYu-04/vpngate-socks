@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -10,6 +10,7 @@ use vpngate_socks::db::Db;
 use vpngate_socks::model::NodeFilter;
 use vpngate_socks::openvpn;
 use vpngate_socks::output;
+use vpngate_socks::socks5;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -85,6 +86,11 @@ async fn main() -> Result<()> {
                 output::print_node(&node, &normalized);
             }
         },
+        Command::Agent { listen, dns, stats } => {
+            let listen: SocketAddr = listen.parse().context("parse --listen")?;
+            let dns: IpAddr = dns.parse().context("parse --dns")?;
+            socks5::Agent::bind(listen, dns, stats).await?.run().await?;
+        }
     }
 
     Ok(())

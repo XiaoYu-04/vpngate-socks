@@ -1,0 +1,95 @@
+//! Local TCP relay from a loopback port to the in-namespace SOCKS5 agent.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Relay {
+    listener: TcpListener,
+    upstream: SocketAddr,
+}
+
+impl Relay {
+    pub async fn bind(listen: SocketAddr, upstream: SocketAddr) -> Result<Self> {
+        let listener = TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("bind relay on {listen}"))?;
+        Ok(Self { listener, upstream })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.listener.local_addr().context("read relay address")
+    }
+
+    pub async fn run(self) -> Result<()> {
+        loop {
+            let (mut client, peer) = self
+                .listener
+                .accept()
+                .await
+                .context("accept relay client")?;
+            let upstream = self.upstream;
+
+            tokio::spawn(async move {
+                match timeout(CONNECT_TIMEOUT, TcpStream::connect(upstream)).await {
+                    Ok(Ok(mut target)) => {
+                        if let Err(error) = copy_bidirectional(&mut client, &mut target).await {
+                            tracing::debug!(%peer, %upstream, %error, "relay closed");
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%peer, %upstream, %error, "relay connect failed");
+                    }
+                    Err(_) => {
+                        tracing::warn!(%peer, %upstream, "relay connect timed out");
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_echo() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.into_split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn relays_bytes() {
+        let echo = spawn_echo().await;
+        let relay = Relay::bind("127.0.0.1:0".parse().unwrap(), echo)
+            .await
+            .unwrap();
+        let address = relay.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = relay.run().await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(b"relay").await.unwrap();
+        let mut echoed = [0u8; 5];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"relay");
+    }
+}

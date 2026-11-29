@@ -30,6 +30,22 @@ pub enum Command {
         #[command(subcommand)]
         command: NodesCommand,
     },
+
+    /// Internal SOCKS5 data-plane agent
+    #[command(hide = true)]
+    Agent {
+        /// Listen address inside the tunnel namespace
+        #[arg(long, value_name = "ADDR")]
+        listen: String,
+
+        /// Upstream DNS resolver
+        #[arg(long, value_name = "IP")]
+        dns: String,
+
+        /// Optional stats Unix socket
+        #[arg(long, value_name = "PATH")]
+        stats: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
