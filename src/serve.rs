@@ -247,6 +247,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/alerts", get(alerts))
         .route("/v1/nodes", get(nodes))
         .route("/v1/nodes/{id}/latency", get(node_latency))
+        .route("/v1/vpngate/latency", get(vpngate_latency))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
         .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
@@ -415,6 +416,54 @@ async fn node_latency(
         latency_ms,
         error,
     }))
+}
+
+#[derive(Debug, Serialize)]
+struct VpnGateLatency {
+    target: &'static str,
+    latency_ms: Option<f64>,
+    status: Option<u16>,
+    error: Option<String>,
+}
+
+async fn vpngate_latency() -> Json<VpnGateLatency> {
+    let target = crate::api::API_URL;
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent(concat!("vpngate-socks/", env!("CARGO_PKG_VERSION")))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return Json(VpnGateLatency {
+                target,
+                latency_ms: None,
+                status: None,
+                error: Some(error.to_string()),
+            });
+        }
+    };
+    let started = Instant::now();
+    let result = timeout(Duration::from_secs(6), client.get(target).send()).await;
+    let (latency_ms, status, error) = match result {
+        Ok(Ok(response)) => {
+            let status = response.status().as_u16();
+            drop(response);
+            (
+                Some(started.elapsed().as_secs_f64() * 1000.0),
+                Some(status),
+                None,
+            )
+        }
+        Ok(Err(error)) => (None, None, Some(error.to_string())),
+        Err(_) => (None, None, Some("VPN Gate request timed out".to_owned())),
+    };
+    Json(VpnGateLatency {
+        target,
+        latency_ms,
+        status,
+        error,
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]

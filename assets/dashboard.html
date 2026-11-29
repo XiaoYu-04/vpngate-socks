@@ -138,7 +138,9 @@
   button.measure:hover { color: var(--accent); border-color: var(--accent); }
   .table-wrap td button + button { margin-left: 6px; }
   .node-status { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
+  .node-status.ok { color: var(--good); }
   .node-status.error { color: var(--bad); }
+  .node-head-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
   button.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
   button.danger:hover { border-color: var(--bad); color: var(--bad); }
   .table-wrap button { padding: 5px 9px; font-size: 11px; }
@@ -259,7 +261,11 @@
         <h2>VPN Gate 节点</h2>
         <p>API Ping 来自节点缓存；连接延迟为服务端 TCP 握手耗时，UDP 节点不支持。</p>
       </div>
-      <span id="node-status" class="node-status">未加载</span>
+      <div class="node-head-actions">
+        <button id="vpngate-latency" class="primary" type="button">测 VPN Gate</button>
+        <span id="vpngate-latency-result" class="node-status">VPN Gate 未测</span>
+        <span id="node-status" class="node-status">未加载</span>
+      </div>
     </div>
     <form id="node-filter" class="manage-form">
       <div class="field narrow">
@@ -557,6 +563,28 @@ async function measureNode(id, cell, button) {
     button.disabled = false;
   }
   return ok;
+}
+
+async function measureVpnGate() {
+  const button = $("vpngate-latency");
+  const result = $("vpngate-latency-result");
+  button.disabled = true;
+  result.className = "node-status";
+  result.textContent = "VPN Gate 检测中…";
+  try {
+    const response = await authorizedFetch("/v1/vpngate/latency");
+    if (!response.ok) throw new Error(await apiError(response, "检测 VPN Gate"));
+    const body = await response.json();
+    if (body.latency_ms == null) throw new Error(body.error || "检测失败");
+    result.textContent = `VPN Gate ${Number(body.latency_ms).toFixed(1)} ms${body.status ? ` · HTTP ${body.status}` : ""}`;
+    result.className = `node-status ${body.status >= 200 && body.status < 400 ? "ok" : "error"}`;
+    result.title = "服务端到 www.vpngate.net API 的 HTTPS 首字节耗时（含 DNS/TCP/TLS）";
+  } catch (error) {
+    result.className = "node-status error";
+    result.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function measureAllNodes() {
@@ -945,6 +973,7 @@ $("node-filter").addEventListener("submit", (event) => {
   loadNodes();
 });
 $("node-measure-all").addEventListener("click", measureAllNodes);
+$("vpngate-latency").addEventListener("click", measureVpnGate);
 $("refresh").addEventListener("click", refresh);
 $("token").addEventListener("click", () => {
   const entered = window.prompt("API Bearer 令牌（留空清除）", apiToken);
