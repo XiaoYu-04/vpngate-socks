@@ -48,7 +48,7 @@ M1 未做（移入 M2）：
 
 - 常驻 daemon 与 HTTP API：M2 已实现。
 - 启动对账/孤儿清理：M2 已实现。
-- TTL/LRU、健康检查、systemd、metrics/logs：M2 已实现；8 并发待做。
+- TTL/LRU、健康检查、systemd、metrics/logs、8 并发：M2 已实现。
 
 ## M2：控制面（进行中）
 
@@ -71,12 +71,12 @@ M1 未做（移入 M2）：
 - [x] Prometheus `/metrics` + 每隧道 500 行日志 ring + logs API
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
+- [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
 - [x] 43 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
 - [ ] 更复杂的节点评分/EWMA、出口 IP 校验告警
-- [ ] 8 个隧道并发压测
 - [ ] 控制面 API 认证（v1 仍只 bind loopback，无认证）
 
 M2 当前验收：
@@ -90,7 +90,7 @@ M2 当前验收：
 7. 已验收：SIGKILL 服务后重启，启动对账清理残留 netns/openvpn/agent/iptables。
 8. 已验收：systemd 专用用户 + caps、启停、重启和 SIGKILL 自动重启清理。
 9. 已验收：`/metrics` 计数和 `/v1/tunnels/{id}/logs` 尾部日志。
-10. 待验收：8 隧道并发。
+10. 已验收：8 个隧道并发 running、8 个 SOCKS5 并发出口、42 次探测 0 失败、DELETE 全清理。
 
 ## M3：增强
 

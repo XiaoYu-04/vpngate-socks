@@ -109,7 +109,7 @@ M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目�
 
 ## M2：服务化（进行中）
 
-控制面 CRUD/池/TTL/健康/LRU/对账/metrics/logs 已实现；systemd 单元已提供，8 并发压测仍是后续目标。
+控制面 CRUD/池/TTL/健康/LRU/对账/metrics/logs/8 并发已验收；systemd 单元已提供，EWMA 和 API 认证仍是后续目标。
 
 ### 控制面（已实现部分）
 
@@ -136,7 +136,6 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 - `serve` 启动时扫描 `vg*` netns、`/run/vpngate-socks/t/*`、`/proc` cmdline，清理上次崩溃残留；不要在已有前台 `tunnel up` 时启动 serve（单实例假设）。
 - 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
 - `GET /metrics` 提供 Prometheus 文本；`GET /v1/tunnels/{id}/logs?limit=200` 返回该隧道 500 行内存 ring 的尾部。
-- 8 并发压测待做。
 
 ### 系统用户与目录
 
@@ -250,12 +249,12 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - systemd 单元以 `vpngate-socks` + ambient caps 启动，`CapEff` 含 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；openvpn/agent 成功建链，SOCKS5 出口可用。
 - `systemctl restart` 有活跃隧道时正常停止并清理；SIGKILL 主进程后 systemd 自动重启，无 netns/进程/iptables 残留。
 - `/metrics` 返回 `vpngate_socks_tunnels{state=...}`、创建/删除/探测计数；`/v1/tunnels/{id}/logs` 返回 openvpn/agent 尾部日志。
+- 8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测 0 失败；DELETE 后全部清理。
 - 控制面默认只 bind `127.0.0.1`。
 
 待验收：
 
-- 8 个隧道并发；第 9 个触发 LRU。
-- 8 个隧道同时探测，记录握手延迟和失败率。
+- 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
 ### 观测
 

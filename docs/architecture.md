@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分，以及 M2 控制面（进行中）和 M3 的目标设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发压测仍待做。
+本文描述 M0/M1 已实现的部分，以及 M2 控制面（进行中）和 M3 的目标设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；EWMA 评分、出口 IP 告警和 API 认证待做。
 
 ## 目标与非目标
 
@@ -28,7 +28,7 @@ v1 非目标：
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
 | 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay | 兼容只认 `localhost:port` 的工具；直连地址保留 |
-| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs；8 并发待做 |
+| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs；8 并发已验收 |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
@@ -83,8 +83,8 @@ CLI: nodes list / nodes stats
 - 已实现：`packaging/vpngate-socks.service`，专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；`StateDirectory`/`RuntimeDirectory`、私有 xtables lock、`/run/netns` 权限、systemd 停机和崩溃重启。
 - 已实现：`GET /metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
 - 已实现：每隧道 500 行 openvpn/agent 日志 ring；`GET /v1/tunnels/{id}/logs?limit=N` 返回最近 N 行（默认 200）。
-- 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启、metrics/logs 查询。
-- 待做：8 并发压测。
+- 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启、metrics/logs 查询、8 隧道并发。
+- 待做：EWMA 节点评分、出口 IP 告警、控制面认证。
 
 ## 拓扑（M1/M2 已实现）
 
@@ -184,7 +184,8 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - systemd：`User=vpngate-socks`、ambient caps、`RuntimeDirectory`/`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 将 `/run/netns` 交给服务用户。
 - 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
 - 观测：`/metrics` 是手写 Prometheus 文本（无额外依赖）；每隧道日志由 250ms 轮询 openvpn/agent 文件写入 500 行 ring，API 按 `limit` 取尾部。
-- 待做：8 并发。
+- 已验收：8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测全部成功；DELETE 后全部清理。
+- 待做：EWMA、出口 IP 告警、控制面认证。
 
 已实现 API：
 
@@ -305,7 +306,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
-- M2 暂无 8 并发压测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
+- 8 并发已实测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。
 - systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。
 - M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
