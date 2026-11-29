@@ -72,7 +72,7 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 43 个测试；`cargo fmt --check`、严格 clippy
+- [x] 45 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
@@ -92,9 +92,9 @@ M2 当前验收：
 9. 已验收：`/metrics` 计数和 `/v1/tunnels/{id}/logs` 尾部日志。
 10. 已验收：8 个隧道并发 running、8 个 SOCKS5 并发出口、42 次探测 0 失败、DELETE 全清理。
 
-## M3：增强
+## M3：增强（进行中）
 
-- [ ] SOCKS5 UDP ASSOCIATE（agent 在 ns 内 bind UDP，按 SOCKS5 UDP 头转发）
+- [x] SOCKS5 UDP ASSOCIATE（IPv4）：agent 在 ns 内 bind UDP，host relay 同端口转发，按 SOCKS5 UDP 头转发；已实测 DNS
 - [ ] RFC1929 用户名/密码认证
 - [ ] PAC 文件：按域名映射到隧道端口
 - [ ] 节点预热（常用国家 top-K）
@@ -118,7 +118,7 @@ M2 当前验收：
 | 隔离 | 每隧道 netns + veth | 断线即无默认路由；DNS 不泄漏 |
 | 规模 | M2 起 8 个并发 | M1 每次前台一个 |
 | 预热 | 不做 | 首个请求承担握手延迟 |
-| 协议 | v1 只 TCP CONNECT | UDP/认证放 M3 |
+| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE | 认证/PAC 放 M3 后续 |
 | 认证 | v1 无 | 只 bind loopback/veth，不暴露 |
 | 部署 | M1 root 前台；M2 systemd | netns 需要 caps |
 | 入口 | `127.0.0.1:2000N` relay + 直连 | relay 兼容 localhost:port |

@@ -104,10 +104,27 @@ async fn main() -> Result<()> {
                 tunnel::up(db_path.as_path(), &node_id, slot, relay_port).await?;
             }
         },
-        Command::Agent { listen, dns, stats } => {
+        Command::Agent {
+            listen,
+            dns,
+            stats,
+            udp_listen,
+            udp_public,
+        } => {
             let listen: SocketAddr = listen.parse().context("parse --listen")?;
             let dns: IpAddr = dns.parse().context("parse --dns")?;
-            socks5::Agent::bind(listen, dns, stats).await?.run().await?;
+            let udp_listen = udp_listen
+                .map(|address| address.parse::<SocketAddr>())
+                .transpose()
+                .context("parse --udp-listen")?;
+            let udp_public = udp_public
+                .map(|address| address.parse::<SocketAddr>())
+                .transpose()
+                .context("parse --udp-public")?;
+            socks5::Agent::bind(listen, dns, stats, udp_listen, udp_public)
+                .await?
+                .run()
+                .await?;
         }
     }
 

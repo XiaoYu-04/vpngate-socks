@@ -256,13 +256,40 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-### 观测
+## M3：UDP ASSOCIATE（IPv4，已实现）
 
-M2 计划：
+客户端流程：
 
-- `/metrics`：隧道状态、握手秒数、探测成功/延迟、字节数、失败原因。
-- 每个隧道保留最近 N 行 openvpn stderr；`GET /v1/tunnels/{id}/logs`。
-- management socket 的 `bytecount` 提供每隧道流量。
+1. 和普通 SOCKS5 一样连接 `127.0.0.1:2000N/TCP`，完成无认证 greeting。
+2. 发 `CMD=3`（UDP ASSOCIATE），目标地址可填 `0.0.0.0:0`。
+3. 读取成功 reply 的 `BND.ADDR:BND.PORT`，即 `127.0.0.1:2000N`。
+4. 把 SOCKS5 UDP 报文（`RSV=0, FRAG=0, ATYP, DST, PORT, DATA`）发到该 UDP 端口；TCP 控制连接保持打开。
+5. 关闭 TCP 控制连接即结束关联。
+
+实现路径：
+
+- host relay 在同一端口同时 bind TCP/UDP；UDP 用绑 `10.200.N.1` 的 socket 转发到 ns 内 agent `10.200.N.2:1081`。
+- agent 在 `CMD=3` 时 bind `1081`，解析 UDP 头，目标 socket 绑 `0.0.0.0:0`（让内核选择 tun0 源地址），把响应按源地址封装回 relay。
+- relay 记录最近 UDP 客户端，把 agent 返回报文发回给它；UDP 报文也更新 LRU activity。
+
+限制：
+
+- 只支持 IPv4 目标；IPv6 目标会被丢弃。
+- 只处理 `FRAG=0`；分片 UDP 不转发。
+- 每个隧道同一时间只支持一个 UDP 关联；第二个 `CMD=3` 返回失败。TCP CONNECT 不受影响。
+- 无 SOCKS5 认证；只 bind `127.0.0.1`。
+
+M3 已验收：
+
+- `127.0.0.1:2000N` TCP `CMD=3` 返回 `BND=127.0.0.1:2000N`。
+- 同一 UDP 关联访问 host echo、pushed DNS（节点实际地址）、`1.1.1.1:53`、`8.8.8.8:53` 均收到正确响应。
+- 关闭 TCP 控制连接后 UDP 关联释放；无 netns/进程/iptables 残留。
+- agent 日志（debug）显示 `UDP ASSOCIATE opened`、`UDP target send`、`UDP target reply`。
+
+## 观测（M2 已实现）
+
+- `/metrics`：隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
+- 每隧道 500 行 openvpn/agent 内存 ring；`GET /v1/tunnels/{id}/logs?limit=N`。
 - 日志字段：`tunnel_id`、`slot`、`node_ip`、`country`、`state`。
 
 ### 升级与回滚
@@ -275,7 +302,7 @@ M2 计划：
 
 ## 安全清单
 
-- M1/M2 relay 和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
+- M1/M2/M3 relay（TCP+UDP）和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
 - v1 无 SOCKS5/API 认证；不要暴露到 LAN/公网。需要暴露时先加认证和防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。

@@ -66,6 +66,14 @@ pub enum Command {
         /// Optional stats Unix socket
         #[arg(long, value_name = "PATH")]
         stats: Option<PathBuf>,
+
+        /// UDP ASSOCIATE listen address inside the tunnel namespace
+        #[arg(long, value_name = "ADDR")]
+        udp_listen: Option<String>,
+
+        /// Public UDP relay address returned to SOCKS5 clients
+        #[arg(long, value_name = "ADDR")]
+        udp_public: Option<String>,
     },
 }
 

@@ -1,7 +1,7 @@
-//! M1 foreground tunnel: netns + openvpn + SOCKS5 agent + relay.
+//! Foreground tunnel: netns + openvpn + SOCKS5 agent + TCP/UDP relay.
 
 use std::fs::{self, File};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -28,6 +28,7 @@ const MANAGEMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const VPN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const AGENT_UDP_PORT: u16 = 1081;
 
 pub async fn up(
     db_path: &Path,
@@ -223,6 +224,10 @@ impl Tunnel {
             .arg(format!("{}:1080", self.config.ns_ip))
             .args(["--dns"])
             .arg(self.dns.to_string())
+            .args(["--udp-listen"])
+            .arg(format!("{}:{AGENT_UDP_PORT}", self.config.ns_ip))
+            .args(["--udp-public"])
+            .arg(self.config.relay_addr().to_string())
             .args(["--stats"])
             .arg(&stats_path)
             .stdin(Stdio::null())
@@ -235,6 +240,11 @@ impl Tunnel {
         let relay = Relay::bind(
             self.config.relay_addr(),
             self.config.ns_addr(),
+            Some(SocketAddr::new(
+                IpAddr::V4(self.config.ns_ip),
+                AGENT_UDP_PORT,
+            )),
+            Some(SocketAddr::new(IpAddr::V4(self.config.host_ip), 0)),
             self.activity.clone(),
         )
         .await?;

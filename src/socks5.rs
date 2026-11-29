@@ -1,6 +1,7 @@
-//! Minimal SOCKS5 CONNECT agent.
+//! SOCKS5 CONNECT and IPv4 UDP ASSOCIATE agent.
 //!
 //! M1 supports no-auth SOCKS5 CONNECT with IPv4, IPv6, and domain targets.
+//! M3 adds IPv4 UDP ASSOCIATE with `FRAG=0` and one association per tunnel.
 //! Domain lookups use an explicit DNS server (the VPN-pushed resolver), so the
 //! agent never falls back to the host's `/etc/resolv.conf`.
 
@@ -16,7 +17,7 @@ use anyhow::{Context, Result};
 use hickory_resolver::TokioAsyncResolver;
 use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,6 +36,8 @@ pub struct Agent {
     resolver: TokioAsyncResolver,
     stats: Arc<Stats>,
     stats_path: Option<PathBuf>,
+    udp_listen: Option<SocketAddr>,
+    udp_public: Option<SocketAddr>,
 }
 
 impl Agent {
@@ -42,6 +45,8 @@ impl Agent {
         listen: SocketAddr,
         dns: IpAddr,
         stats_path: Option<PathBuf>,
+        udp_listen: Option<SocketAddr>,
+        udp_public: Option<SocketAddr>,
     ) -> Result<Self> {
         let config = ResolverConfig::from_parts(
             None,
@@ -58,6 +63,8 @@ impl Agent {
             resolver,
             stats: Arc::new(Stats::default()),
             stats_path,
+            udp_listen,
+            udp_public,
         })
     }
 
@@ -86,9 +93,13 @@ impl Agent {
                 .context("accept SOCKS5 client")?;
             let resolver = self.resolver.clone();
             let stats = self.stats.clone();
+            let udp_listen = self.udp_listen;
+            let udp_public = self.udp_public;
 
             tokio::spawn(async move {
-                if let Err(error) = handle_client(stream, resolver, stats.clone()).await {
+                if let Err(error) =
+                    handle_client(stream, resolver, stats.clone(), udp_listen, udp_public).await
+                {
                     stats.set_error(&error.to_string());
                     tracing::warn!(%peer, %error, "SOCKS5 client failed");
                 }
@@ -101,6 +112,8 @@ async fn handle_client(
     mut client: TcpStream,
     resolver: TokioAsyncResolver,
     stats: Arc<Stats>,
+    udp_listen: Option<SocketAddr>,
+    udp_public: Option<SocketAddr>,
 ) -> Result<(), SocksError> {
     let _guard = stats.enter();
     client.set_nodelay(true).map_err(SocksError::io)?;
@@ -121,6 +134,10 @@ async fn handle_client(
             return Err(error);
         }
     };
+
+    if request.command == 3 {
+        return handle_udp_associate(client, resolver, udp_listen, udp_public).await;
+    }
 
     let mut upstream = match connect_target(&request, &resolver).await {
         Ok(stream) => stream,
@@ -191,10 +208,10 @@ async fn read_request(client: &mut TcpStream) -> Result<Request, SocksError> {
             "unsupported SOCKS version",
         ));
     }
-    if header[1] != 1 {
+    if header[1] != 1 && header[1] != 3 {
         return Err(SocksError::new(
             REPLY_COMMAND_NOT_SUPPORTED,
-            "only CONNECT is supported",
+            "only CONNECT and UDP ASSOCIATE are supported",
         ));
     }
 
@@ -246,6 +263,7 @@ async fn read_request(client: &mut TcpStream) -> Result<Request, SocksError> {
     client.read_exact(&mut port).await.map_err(SocksError::io)?;
 
     Ok(Request {
+        command: header[1],
         address,
         port: u16::from_be_bytes(port),
     })
@@ -296,6 +314,196 @@ async fn send_reply(client: &mut TcpStream, code: u8) -> io::Result<()> {
     client.write_all(&reply).await
 }
 
+async fn handle_udp_associate(
+    mut client: TcpStream,
+    resolver: TokioAsyncResolver,
+    udp_listen: Option<SocketAddr>,
+    udp_public: Option<SocketAddr>,
+) -> Result<(), SocksError> {
+    let (Some(udp_listen), Some(udp_public)) = (udp_listen, udp_public) else {
+        let error = SocksError::new(
+            REPLY_COMMAND_NOT_SUPPORTED,
+            "UDP ASSOCIATE is not configured",
+        );
+        let _ = send_reply(&mut client, error.code).await;
+        return Err(error);
+    };
+
+    let udp = match UdpSocket::bind(udp_listen).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            let error = SocksError::new(
+                REPLY_GENERAL_FAILURE,
+                format!("bind UDP listener {udp_listen}: {error}"),
+            );
+            let _ = send_reply(&mut client, error.code).await;
+            return Err(error);
+        }
+    };
+    let target = match UdpSocket::bind(SocketAddr::new(
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        0,
+    ))
+    .await
+    {
+        Ok(socket) => socket,
+        Err(error) => {
+            let error = SocksError::new(
+                REPLY_GENERAL_FAILURE,
+                format!("bind UDP target socket: {error}"),
+            );
+            let _ = send_reply(&mut client, error.code).await;
+            return Err(error);
+        }
+    };
+
+    tracing::info!(%udp_listen, %udp_public, "UDP ASSOCIATE opened");
+    send_bound_reply(&mut client, REPLY_SUCCESS, udp_public)
+        .await
+        .map_err(SocksError::io)?;
+    let result = handle_udp_loop(client, udp, target, resolver).await;
+    tracing::info!(?result, "UDP ASSOCIATE closed");
+    result
+}
+
+async fn handle_udp_loop(
+    mut control: TcpStream,
+    udp: UdpSocket,
+    target: UdpSocket,
+    resolver: TokioAsyncResolver,
+) -> Result<(), SocksError> {
+    let mut control_buf = [0u8; 1];
+    let mut packet = vec![0u8; 65_535];
+    let mut response = vec![0u8; 65_535];
+    let mut peer: Option<SocketAddr> = None;
+
+    loop {
+        tokio::select! {
+            result = control.read(&mut control_buf) => {
+                if result.map_err(SocksError::io)? == 0 {
+                    return Ok(());
+                }
+            }
+            result = udp.recv_from(&mut packet) => {
+                let (length, from) = result.map_err(SocksError::io)?;
+                peer = Some(from);
+                tracing::debug!(%from, length, "UDP datagram from relay");
+                let parsed = timeout(
+                    CONNECT_TIMEOUT,
+                    parse_udp_packet(&packet[..length], &resolver),
+                )
+                .await
+                .ok()
+                .flatten();
+                let Some((target_addr, payload)) = parsed else {
+                    tracing::debug!(%from, length, "dropping malformed or unsupported UDP datagram");
+                    continue;
+                };
+                tracing::debug!(%target_addr, payload = payload.len(), "UDP target send");
+                if let Err(error) = target.send_to(&payload, target_addr).await {
+                    tracing::debug!(%target_addr, %error, "UDP target send failed");
+                }
+            }
+            result = target.recv_from(&mut response) => {
+                let (length, from) = result.map_err(SocksError::io)?;
+                tracing::debug!(%from, length, "UDP target reply");
+                if let Some(peer) = peer {
+                    let datagram = encode_udp_packet(from, &response[..length]);
+                    if let Err(error) = udp.send_to(&datagram, peer).await {
+                        tracing::debug!(%peer, %error, "UDP client reply failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn parse_udp_packet(
+    packet: &[u8],
+    resolver: &TokioAsyncResolver,
+) -> Option<(SocketAddr, Vec<u8>)> {
+    if packet.len() < 4 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
+        return None;
+    }
+    let (address, offset) = parse_udp_address(packet, 3)?;
+    if packet.len() < offset + 2 {
+        return None;
+    }
+    let port = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+    let target = resolve_target(
+        &Request {
+            command: 3,
+            address,
+            port,
+        },
+        resolver,
+    )
+    .await
+    .ok()?;
+    if target.is_ipv6() {
+        return None;
+    }
+    Some((target, packet[offset + 2..].to_vec()))
+}
+
+fn parse_udp_address(packet: &[u8], offset: usize) -> Option<(Address, usize)> {
+    match *packet.get(offset)? {
+        1 => {
+            let bytes: [u8; 4] = packet.get(offset + 1..offset + 5)?.try_into().ok()?;
+            Some((Address::Ip(IpAddr::from(bytes)), offset + 5))
+        }
+        3 => {
+            let length = *packet.get(offset + 1)? as usize;
+            if length == 0 {
+                return None;
+            }
+            let domain = packet.get(offset + 2..offset + 2 + length)?;
+            let domain = String::from_utf8(domain.to_vec()).ok()?;
+            Some((Address::Domain(domain), offset + 2 + length))
+        }
+        4 => {
+            let bytes: [u8; 16] = packet.get(offset + 1..offset + 17)?.try_into().ok()?;
+            Some((Address::Ip(IpAddr::from(bytes)), offset + 17))
+        }
+        _ => None,
+    }
+}
+
+fn encode_udp_packet(from: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(22 + payload.len());
+    packet.extend_from_slice(&[0, 0, 0]);
+    match from.ip() {
+        IpAddr::V4(ip) => {
+            packet.push(1);
+            packet.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            packet.push(4);
+            packet.extend_from_slice(&ip.octets());
+        }
+    }
+    packet.extend_from_slice(&from.port().to_be_bytes());
+    packet.extend_from_slice(payload);
+    packet
+}
+
+async fn send_bound_reply(client: &mut TcpStream, code: u8, address: SocketAddr) -> io::Result<()> {
+    let mut reply = Vec::with_capacity(22);
+    reply.extend_from_slice(&[5, code, 0]);
+    match address.ip() {
+        IpAddr::V4(ip) => {
+            reply.push(1);
+            reply.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            reply.push(4);
+            reply.extend_from_slice(&ip.octets());
+        }
+    }
+    reply.extend_from_slice(&address.port().to_be_bytes());
+    client.write_all(&reply).await
+}
+
 fn reply_code(error: &io::Error) -> u8 {
     match error.kind() {
         io::ErrorKind::ConnectionRefused => REPLY_CONNECTION_REFUSED,
@@ -307,11 +515,12 @@ fn reply_code(error: &io::Error) -> u8 {
 
 #[derive(Debug)]
 struct Request {
+    command: u8,
     address: Address,
     port: u16,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Address {
     Ip(IpAddr),
     Domain(String),
@@ -428,16 +637,38 @@ mod tests {
     }
 
     async fn start_agent() -> SocketAddr {
+        start_agent_with_udp(None, None).await
+    }
+
+    async fn start_agent_with_udp(
+        udp_listen: Option<SocketAddr>,
+        udp_public: Option<SocketAddr>,
+    ) -> SocketAddr {
         let agent = Agent::bind(
             "127.0.0.1:0".parse().unwrap(),
             "1.1.1.1".parse().unwrap(),
             None,
+            udp_listen,
+            udp_public,
         )
         .await
         .unwrap();
         let address = agent.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = agent.run().await;
+        });
+        address
+    }
+
+    async fn spawn_udp_echo() -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let (length, peer) = socket.recv_from(&mut buffer).await.unwrap();
+                socket.send_to(&buffer[..length], peer).await.unwrap();
+            }
         });
         address
     }
@@ -459,6 +690,31 @@ mod tests {
         let mut rest = vec![0u8; address_length + 2];
         stream.read_exact(&mut rest).await.unwrap();
         header[1]
+    }
+
+    async fn read_reply_address(stream: &mut TcpStream) -> (u8, SocketAddr) {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 5);
+        let address = match header[3] {
+            1 => {
+                let mut bytes = [0u8; 4];
+                stream.read_exact(&mut bytes).await.unwrap();
+                IpAddr::from(bytes)
+            }
+            4 => {
+                let mut bytes = [0u8; 16];
+                stream.read_exact(&mut bytes).await.unwrap();
+                IpAddr::from(bytes)
+            }
+            other => panic!("unexpected address type {other}"),
+        };
+        let mut port = [0u8; 2];
+        stream.read_exact(&mut port).await.unwrap();
+        (
+            header[1],
+            SocketAddr::new(address, u16::from_be_bytes(port)),
+        )
     }
 
     async fn request(agent: SocketAddr, target: SocketAddr, command: u8) -> (TcpStream, u8) {
@@ -497,8 +753,55 @@ mod tests {
     async fn rejects_unsupported_command() {
         let echo = spawn_echo().await;
         let agent = start_agent().await;
-        let (_client, code) = request(agent, echo, 3).await;
+        let (_client, code) = request(agent, echo, 2).await;
         assert_eq!(code, REPLY_COMMAND_NOT_SUPPORTED);
+    }
+
+    #[tokio::test]
+    async fn udp_associate_relays_datagrams() {
+        let echo = spawn_udp_echo().await;
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bound = probe.local_addr().unwrap();
+        drop(probe);
+        let agent = start_agent_with_udp(Some(bound), Some(bound)).await;
+
+        let mut control = TcpStream::connect(agent).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        control.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+
+        let mut request = vec![5, 3, 0, 1, 0, 0, 0, 0];
+        request.extend([0, 0]);
+        control.write_all(&request).await.unwrap();
+        let (code, reply_addr) = read_reply_address(&mut control).await;
+        assert_eq!(code, REPLY_SUCCESS);
+        assert_eq!(reply_addr, bound);
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = vec![0, 0, 0, 1];
+        match echo.ip() {
+            IpAddr::V4(ip) => datagram.extend(ip.octets()),
+            IpAddr::V6(ip) => datagram.extend(ip.octets()),
+        }
+        datagram.extend(echo.port().to_be_bytes());
+        datagram.extend_from_slice(b"udp");
+        client.send_to(&datagram, reply_addr).await.unwrap();
+
+        let mut response = [0u8; 2048];
+        let (length, from) = timeout(Duration::from_secs(2), client.recv_from(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, reply_addr);
+        let (address, offset) = parse_udp_address(&response[..length], 3).unwrap();
+        let port = u16::from_be_bytes([response[offset], response[offset + 1]]);
+        match address {
+            Address::Ip(ip) => assert_eq!(ip, echo.ip()),
+            Address::Domain(domain) => panic!("unexpected domain {domain}"),
+        }
+        assert_eq!(port, echo.port());
+        assert_eq!(&response[offset + 2..length], b"udp");
     }
 
     #[tokio::test]

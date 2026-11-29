@@ -2,7 +2,8 @@
 //!
 //! M0 fetches the VPN Gate API, parses node metadata and embedded OpenVPN
 //! configurations, and caches them in SQLite. M1 adds a foreground single
-//! tunnel: netns + openvpn + a SOCKS5 agent behind a loopback relay.
+//! tunnel: netns + openvpn + a SOCKS5 agent behind a loopback relay. M3 adds
+//! IPv4 UDP ASSOCIATE through the same relay port.
 
 pub mod api;
 pub mod cli;
