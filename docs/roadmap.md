@@ -63,7 +63,7 @@ M1 未做（移入 M2）：
 - [x] 内存 manager：starting/running/stopping；oneshot 停止信号
 - [x] SIGTERM 停止 server 后清理所有隧道；DELETE 清理 netns/veth/iptables
 - [x] `ttl_sec`（默认 3600）和后台 reaper；到期停止并清理
-- [x] 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:443`；连续 2 次失败或 openvpn 退出后换节点
+- [x] 健康探测：每 10 秒读取 `api.ipify.org:80` 出口 IP（443 CONNECT fallback）；连续 2 次失败或 openvpn 退出后换节点
 - [x] 失败节点黑名单 10 分钟；同 slot/relay 端口重建，最多 3 次替代
 - [x] LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay 接入更新 activity
 - [x] 启动对账：扫描 `vg*`/运行目录/`/proc`，TERM/KILL 残留进程并清理规则
@@ -72,11 +72,11 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 49 个测试；`cargo fmt --check`、严格 clippy
+- [x] 51 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
-- [ ] 更复杂的节点评分/EWMA、出口 IP 校验告警
+- [ ] 更复杂的节点评分/EWMA、出口 IP 与节点 IP 不一致告警
 - [ ] 控制面 API 认证（v1 仍只 bind loopback，无认证）
 
 M2 当前验收：
@@ -99,7 +99,7 @@ M2 当前验收：
 - [x] PAC：JSON 域名后缀 → tunnel id，`GET /v1/pac` 动态生成，未运行目标 fail-closed；auth 时 409
 - [x] 节点预热：启动后 top-N 国家各建一个隧道，最多 3 节点重试，不驱逐已有隧道
 - [x] 指标面板：`/dashboard` 自包含 HTML，5 秒刷新隧道与 Prometheus 计数器
-- [ ] 告警（出口 IP 变化、连续失败、容量）
+- [x] 告警：出口 IP 变化、连续失败、换节点、节点启动失败、容量和 prewarm；`/v1/alerts` + 面板
 - [ ] 多实例隔离（独立地址池/端口/NAT chain）
 
 ## v1 非目标

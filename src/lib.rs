@@ -5,6 +5,7 @@
 //! tunnel: netns + openvpn + a SOCKS5 agent behind a loopback relay. M3 adds
 //! IPv4 UDP ASSOCIATE through the same relay port.
 
+pub mod alerts;
 pub mod api;
 pub mod cli;
 pub mod db;

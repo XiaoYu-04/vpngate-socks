@@ -130,8 +130,8 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 - `serve` 默认只 bind `127.0.0.1:8080`；手动前台创建隧道需要 root，systemd 单元用专用用户 + caps；`/healthz`、`/v1/nodes` 不需要。
 - 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
 - `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（默认 3600，1..86400）。
-- 健康探测每 10 秒通过 ns 内 agent 直连 `api.ipify.org:443`；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
-- API 记录包含 `last_used_at`、`health_failures`、`last_probe_at`、`last_error`；换节点期间 `state=starting`。
+- 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80`（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
+- API 记录包含 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`；换节点期间 `state=starting`。
 - 达到 `--max-tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity。
 - `serve` 启动时扫描 `vg*` netns、`/run/vpngate-socks/t/*`、`/proc` cmdline，清理上次崩溃残留；不要在已有前台 `tunnel up` 时启动 serve（单实例假设）。
 - 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
@@ -276,7 +276,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC、预热与面板（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板与告警（已实现）
 
 客户端流程：
 
@@ -344,6 +344,13 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 - 预热隧道是普通隧道，可通过 `GET /v1/tunnels` 或 PAC 使用；TTL、健康检查、DELETE 一致。
 - 可通过 `VPNGATE_SOCKS_PREWARM` / `VPNGATE_SOCKS_PREWARM_COUNTRIES` 注入 systemd `service.env`。
 
+### 告警
+
+- `GET /v1/alerts?limit=N` 返回最近 200 条内存告警；`/metrics` 暴露 `vpngate_socks_alerts_total`。
+- 事件包括 `health_failures`、`node_replaced`、`replacement_exhausted`/`replacement_limit`、`node_start_failed`、`capacity_eviction`/`capacity_blocked`、`prewarm_exhausted`、`exit_ip_changed`。
+- 健康探测经 `api.ipify.org:80` 读取出口 IP；首次记录不告警，后续变化告警。443 CONNECT 作为 HTTP 失败时的健康回退。
+- 告警只在内存 ring，重启丢失；无 webhook/持久化。`/dashboard` 显示最近 8 条。
+
 ### 指标面板
 
 浏览器打开：
@@ -374,10 +381,12 @@ M3 已验收：
 - PAC：无活动隧道时规则 fail-closed；创建 t1/t2 后动态返回 20001/20002；auth+PAC 返回 409。
 - 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
 - 面板：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；无 JS/console 错误。
+- 告警：`/v1/alerts` 记录 capacity eviction 和 node_start_failed；健康探测写入 `exit_ip`，面板显示最近告警。
 
 ## 观测（M2 已实现）
 
-- `/metrics`：隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
+- `/metrics`：隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测/告警计数。
+- `/v1/alerts`：最近告警 ring，面板显示最近 8 条。
 - 每隧道 500 行 openvpn/agent 内存 ring；`GET /v1/tunnels/{id}/logs?limit=N`。
 - 日志字段：`tunnel_id`、`slot`、`node_ip`、`country`、`state`。
 

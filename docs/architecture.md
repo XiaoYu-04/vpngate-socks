@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热和指标面板已实现。EWMA 评分、出口 IP 告警和 API 认证待做。
+本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板和告警已实现。EWMA 评分和 API 认证待做。
 
 ## 目标与非目标
 
@@ -77,14 +77,14 @@ CLI: nodes list / nodes stats
 - 已实现：`GET /healthz`、`GET /v1/nodes`、`GET/POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`。
 - 已实现：内存 manager、slot/relay 池（最多 8）、按 `node_id` 或 `country` 选节点、watch/oneshot 启停、SIGTERM 全局清理。
 - 已实现：`ttl_sec`（默认 3600，1..86400）和后台 reaper；到期后停止隧道并清理。
-- 已实现：每 10 秒通过 ns 内 agent 直连做 SOCKS5 探测（域名 `api.ipify.org:443`）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
+- 已实现：每 10 秒通过 ns 内 agent 探测 `api.ipify.org:80` 并读取出口 IP（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
 - 已实现：达到 `max_tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity，健康探测走直连不参与 LRU。
 - 已实现：启动对账扫描 `vg*` netns、运行目录和 `/proc` cmdline，TERM/KILL 残留进程并删除规则/链接/目录。
 - 已实现：`packaging/vpngate-socks.service`，专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；`StateDirectory`/`RuntimeDirectory`、私有 xtables lock、`/run/netns` 权限、systemd 停机和崩溃重启。
 - 已实现：`GET /metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
 - 已实现：每隧道 500 行 openvpn/agent 日志 ring；`GET /v1/tunnels/{id}/logs?limit=N` 返回最近 N 行（默认 200）。
 - 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启、metrics/logs 查询、8 隧道并发。
-- 待做：EWMA 节点评分、出口 IP 告警、控制面认证。
+- 待做：EWMA 节点评分、控制面认证。
 
 ## 拓扑（M1/M2/M3 已实现）
 
@@ -123,7 +123,7 @@ flowchart LR
 
 M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在；RFC1929 在建链前完成。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC、预热与面板（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板与告警（已实现）
 
 ### UDP ASSOCIATE
 
@@ -168,6 +168,15 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 页面无 CDN/外部 JS/CSS；每 5 秒并行拉取 `/v1/tunnels` 和 `/metrics`，解析 Prometheus 文本并更新卡片与隧道表。
 - 展示 running/starting/stopping、黑名单、created/deleted/evicted/expired/replacements/probes/failures，以及端口、TTL、最后探测/使用和最近错误。
 - 面板只读、无认证；依赖控制面默认 bind `127.0.0.1`。浏览器实测无 console error。
+
+### 告警与出口 IP
+
+- 内存 ring 保存最近 200 条告警，`GET /v1/alerts?limit=N` 返回 JSON；`/metrics` 增加 `vpngate_socks_alerts_total`。
+- 事件：`health_failures`（连续 2 次）、`node_replaced`、`replacement_exhausted`/`replacement_limit`、`node_start_failed`、`capacity_eviction`/`capacity_blocked`、`prewarm_exhausted`、`exit_ip_changed`。
+- 健康探测优先 CONNECT `api.ipify.org:80` 并发 HTTP GET，解析出口 IP；失败时回退到 443 CONNECT 健康检查且本次不产生 exit IP。
+- 出口 IP 首次成功只记录；后续成功探测不同则告警。换节点时清空，避免旧出口误报。
+- 告警消息在入 ring 前截断到 800 字符，日志同样使用截断后的消息。
+- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、面板显示告警；51 个测试。
 
 ## 地址与端口规划
 
@@ -229,17 +238,18 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - slot/relay 池：`10.200.<slot>.0/30`、`127.0.0.1:(20000+slot)`；同一节点不允许重复活跃。
 - `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`；创建需要 root。
 - SIGTERM 停止 HTTP server，然后停止所有隧道并清理。
-- 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:443`；连续 2 次失败或 openvpn 退出 → 黑名单 10 分钟 → 同 slot/relay 重建，最多 3 次。
-- API DTO 暴露 `last_used_at`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
+- 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:80` + HTTP 读取出口 IP；HTTP 失败回退 443 CONNECT。连续 2 次失败或 openvpn 退出 → 黑名单 10 分钟 → 同 slot/relay 重建，最多 3 次。
+- API DTO 暴露 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
 - LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay TCP/UDP 接入更新 activity。
 - 启动对账：扫描 netns/运行目录/`/proc`，清理上次崩溃残留。
 - 预热：启动后按国家创建最多 N 个隧道，失败节点短黑名单并重试。
-- 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON 和 Prometheus 文本。
+- 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON、Prometheus 文本和最近告警。
+- 告警：health/replacement/capacity/exit-IP 事件写入 200 条 ring。
 - systemd：`User=vpngate-socks`、ambient caps、`RuntimeDirectory`/`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 将 `/run/netns` 交给服务用户。
 - 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
 - 观测：`/metrics` 是手写 Prometheus 文本（无额外依赖）；每隧道日志由 250ms 轮询 openvpn/agent 文件写入 500 行 ring，API 按 `limit` 取尾部。
 - 已验收：8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测全部成功；DELETE 后全部清理。
-- 待做：EWMA、出口 IP 告警、控制面认证。
+- 待做：EWMA、控制面认证。
 
 已实现 API：
 
@@ -249,6 +259,7 @@ GET    /
 GET    /healthz
 GET    /metrics
 GET    /v1/pac
+GET    /v1/alerts?limit=100
 GET    /v1/nodes?country=JP&proto=tcp&limit=20
 GET    /v1/tunnels
 POST   /v1/tunnels        {node_id? | country?, proto?, slot?, ttl_sec?}
@@ -340,8 +351,8 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - 过滤：国家、协议、端口 443、最低 Speed、最高 Ping、失败黑名单。
 - 排序：API 指标 + 历史成功率 EWMA + 握手耗时。
 - `Speed` 单位未明确，只做相对排序。
-- 探测：通过该隧道的 SOCKS5 访问 `https://api.ipify.org`（带 fallback），
-  记录出口 IP 和延迟；出口 IP != 节点 IP 只告警（可能节点 NAT）。
+- 探测：通过该隧道的 SOCKS5 访问 `http://api.ipify.org`（443 CONNECT fallback），
+  记录出口 IP 和延迟；出口 IP 变化告警，出口 IP != 节点 IP 视为可能的节点 NAT，不作为失败。
 - 连续 2 次失败 → 黑名单 TTL + 换节点。
 - 预热可选；未预热的节点首个请求仍承担握手延迟。
 
@@ -370,7 +381,8 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - 预热是 best-effort，不保证每个国家都有可用节点；失败原因写入日志，可通过 API 重试。
 - 预热只在启动时执行，不覆盖后续新增国家；未预热节点首次连接延迟高。
 - 面板无认证且只读；与 API 一样依赖 loopback bind。
-- 面板每 5 秒轮询，Prometheus 解析失败时状态计数回退到隧道 JSON；告警仍未实现。
+- 面板每 5 秒轮询，Prometheus 解析失败时状态计数回退到隧道 JSON。
+- 告警只在内存中，进程重启后丢失；没有 webhook/持久化，API 与面板均无认证。
 - 8 并发已实测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。
 - systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。

@@ -120,6 +120,18 @@
   .health-warn { color: var(--warn); }
   .error-text { max-width: 260px; overflow: hidden; text-overflow: ellipsis; color: var(--bad); }
   .empty { padding: 28px 18px !important; color: var(--muted); text-align: center; }
+  .alerts-panel { margin-top: 14px; }
+  .alerts { display: grid; gap: 8px; padding: 14px 18px; max-height: 300px; overflow: auto; }
+  .alert { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; background: var(--panel-strong); }
+  .alert-top { display: flex; align-items: center; gap: 8px; font-size: 11px; }
+  .alert-top code { color: var(--muted); }
+  .severity { padding: 2px 6px; border-radius: 5px; font: 10px var(--mono); text-transform: uppercase; }
+  .severity.info { color: var(--accent); background: var(--accent-dim); }
+  .severity.warning { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  .severity.critical { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+  .alert-time { margin-left: auto; color: var(--muted); font: 10px var(--mono); }
+  .alert-scope { margin-top: 4px; color: var(--muted); font: 10px var(--mono); }
+  .alert-message { margin: 4px 0 0; font-size: 12px; line-height: 1.45; word-break: break-word; max-height: 3.9em; overflow: hidden; }
   footer { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; justify-content: space-between; margin-top: 16px; color: var(--muted); font-size: 12px; }
   footer a { color: var(--accent); text-decoration: none; }
   footer a:hover { text-decoration: underline; }
@@ -162,6 +174,7 @@
     <article class="card"><span class="label">Replacements</span><strong id="metric-replacements" class="value">—</strong><span class="hint">health failover</span></article>
     <article class="card"><span class="label">Health probes</span><strong id="metric-probes" class="value">—</strong><span class="hint">cumulative</span></article>
     <article class="card"><span class="label">Probe failures</span><strong id="metric-probe-failures" class="value">—</strong><span class="hint">cumulative</span></article>
+    <article class="card"><span class="label">Alerts</span><strong id="metric-alerts" class="value">—</strong><span class="hint">in-memory history</span></article>
   </section>
 
   <section class="panel" aria-label="Tunnel list">
@@ -182,6 +195,7 @@
             <th scope="col">Node</th>
             <th scope="col">SOCKS5</th>
             <th scope="col">Direct</th>
+            <th scope="col">Exit IP</th>
             <th scope="col">TTL</th>
             <th scope="col">Health failures</th>
             <th scope="col">Last probe</th>
@@ -190,9 +204,22 @@
           </tr>
         </thead>
         <tbody id="tunnels-body">
-          <tr><td class="empty" colspan="11">Loading…</td></tr>
+          <tr><td class="empty" colspan="12">Loading…</td></tr>
         </tbody>
       </table>
+    </div>
+  </section>
+
+  <section class="panel alerts-panel" aria-label="Recent alerts">
+    <div class="panel-head">
+      <div>
+        <h2>Recent alerts</h2>
+        <p>Health, replacement, capacity and exit-IP changes (latest 8).</p>
+      </div>
+      <span class="stamp">GET /v1/alerts</span>
+    </div>
+    <div id="alerts-list" class="alerts" aria-live="polite">
+      <div class="empty">No alerts</div>
     </div>
   </section>
 
@@ -294,7 +321,7 @@ function renderTunnels(tunnels) {
   if (!Array.isArray(tunnels) || tunnels.length === 0) {
     const row = document.createElement("tr");
     const empty = cell("No tunnels", "empty");
-    empty.colSpan = 11;
+    empty.colSpan = 12;
     row.appendChild(empty);
     body.appendChild(row);
     return;
@@ -307,6 +334,7 @@ function renderTunnels(tunnels) {
     row.appendChild(cell(tunnel.node_id || "—", "mono", tunnel.node_ip || ""));
     row.appendChild(cell(tunnel.socks5 || "—", "mono"));
     row.appendChild(cell(tunnel.direct || "—", "mono"));
+    row.appendChild(cell(tunnel.exit_ip || "—", "mono"));
     row.appendChild(cell(formatTtl(tunnel.expires_at), "", formatTime(tunnel.expires_at)));
     row.appendChild(cell(String(tunnel.health_failures ?? 0), Number(tunnel.health_failures) > 0 ? "health-warn" : "muted"));
     row.appendChild(cell(formatTime(tunnel.last_probe_at), "muted"));
@@ -332,6 +360,43 @@ function renderMetrics(metrics, tunnels) {
   setMetric("metric-replacements", metricValue(metrics, "vpngate_socks_tunnel_replacements_total") ?? 0);
   setMetric("metric-probes", metricValue(metrics, "vpngate_socks_health_probes_total") ?? 0);
   setMetric("metric-probe-failures", metricValue(metrics, "vpngate_socks_health_probe_failures_total") ?? 0);
+  setMetric("metric-alerts", metricValue(metrics, "vpngate_socks_alerts_total") ?? 0);
+}
+
+function renderAlerts(alerts) {
+  const list = $("alerts-list");
+  list.replaceChildren();
+  if (!Array.isArray(alerts) || alerts.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No alerts";
+    list.appendChild(empty);
+    return;
+  }
+  for (const alert of alerts) {
+    const item = document.createElement("article");
+    item.className = "alert";
+    const top = document.createElement("div");
+    top.className = "alert-top";
+    const severity = document.createElement("span");
+    severity.className = `severity ${["info", "warning", "critical"].includes(alert.severity) ? alert.severity : "info"}`;
+    severity.textContent = alert.severity || "info";
+    const code = document.createElement("code");
+    code.textContent = alert.code || "alert";
+    const time = document.createElement("span");
+    time.className = "alert-time";
+    time.textContent = formatTime(alert.at);
+    top.append(severity, code, time);
+    const scope = document.createElement("div");
+    scope.className = "alert-scope";
+    scope.textContent = [alert.tunnel, alert.node].filter(Boolean).join(" · ") || "control plane";
+    const message = document.createElement("p");
+    message.className = "alert-message";
+    message.textContent = alert.message || "";
+    message.title = alert.message || "";
+    item.append(top, scope, message);
+    list.appendChild(item);
+  }
 }
 
 function setStatus(kind, text) {
@@ -351,16 +416,20 @@ async function refresh() {
   refreshing = true;
   $("refresh").disabled = true;
   try {
-    const [tunnelsResponse, metricsResponse] = await Promise.all([
+    const [tunnelsResponse, metricsResponse, alertsResponse] = await Promise.all([
       fetch("/v1/tunnels", { cache: "no-store" }),
-      fetch("/metrics", { cache: "no-store" })
+      fetch("/metrics", { cache: "no-store" }),
+      fetch("/v1/alerts?limit=8", { cache: "no-store" })
     ]);
     if (!tunnelsResponse.ok) throw new Error(`/v1/tunnels HTTP ${tunnelsResponse.status}`);
     if (!metricsResponse.ok) throw new Error(`/metrics HTTP ${metricsResponse.status}`);
+    if (!alertsResponse.ok) throw new Error(`/v1/alerts HTTP ${alertsResponse.status}`);
     const tunnels = await tunnelsResponse.json();
     const metrics = parseMetrics(await metricsResponse.text());
+    const alerts = await alertsResponse.json();
     renderTunnels(tunnels);
     renderMetrics(metrics, tunnels);
+    renderAlerts(alerts);
     $("updated").textContent = `Updated ${new Date().toLocaleTimeString("en-GB")}`;
     setStatus("live", "Live");
     setError("");

@@ -5,7 +5,7 @@
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA/API 认证待做。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热和指标面板已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板和告警已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台；`/v1/alerts` 记录健康和容量事件。
 
 ## 状态
 
@@ -14,7 +14,7 @@
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
 | M2 | 控制面、8 隧道池、健康检查、systemd | 核心完成：serve/CRUD/池/TTL/健康/LRU/对账/metrics/logs/unit/8 并发 |
-| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板 | 进行中：UDP/RFC1929/PAC/预热/面板已完成 |
+| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警 | 进行中：UDP/RFC1929/PAC/预热/面板/告警已完成 |
 
 M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。EWMA 评分和 API 认证在 M2/M3 后续。
 
@@ -140,15 +140,16 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 | `GET /healthz` | 健康检查 |
 | `GET /metrics` | Prometheus 文本指标 |
 | `GET /v1/pac` | 动态 PAC（需 `--pac-file`；RFC1929 启用时 409） |
+| `GET /v1/alerts?limit=100` | 最近告警（默认 100，最多 200） |
 | `GET /v1/nodes?country=JP&proto=tcp&limit=20` | 查询节点缓存 |
 | `GET /v1/tunnels` | 列出隧道与端点 |
 | `POST /v1/tunnels` | 创建隧道 |
 | `DELETE /v1/tunnels/{id}` | 停止并清理隧道 |
 | `GET /v1/tunnels/{id}/logs?limit=200` | 该隧道最近日志（默认 200，最多 500 行） |
 
-`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`last_used_at`/`health_failures`/`last_probe_at`/`last_error`。TTL 到期的隧道由后台 reaper 停止并清理。
+`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`last_used_at`/`exit_ip`/`health_failures`/`last_probe_at`/`last_error`。TTL 到期的隧道由后台 reaper 停止并清理。
 
-健康探测每 10 秒通过 ns 内 agent 直连 `api.ipify.org:443`。连续 2 次失败或 openvpn 退出时：把当前节点加入 10 分钟黑名单，在同一 slot/relay 端口上重建，最多尝试 3 个替代节点；换节点期间 API `state` 为 `starting`，成功后恢复 `running`，客户端端口不变。
+健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80` 的出口 IP（HTTP 失败时回退到 443 CONNECT）。连续 2 次失败或 openvpn 退出时：把当前节点加入 10 分钟黑名单，在同一 slot/relay 端口上重建，最多尝试 3 个替代节点；换节点期间 API `state` 为 `starting`，成功后恢复 `running`，客户端端口不变。
 
 达到 `--max-tunnels` 时，新创建会淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入会更新 `last_used_at`，健康探测走直连不会污染 LRU。`serve` 启动时扫描 `vg*` netns、`/run/vpngate-socks/t/*` 和进程 cmdline，清理上次崩溃残留的 openvpn/agent、iptables、veth 和 netns。
 
@@ -177,7 +178,9 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels` 与 `/metrics`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数，以及隧道端口、TTL 和错误。面板只读且无认证，默认只 bind loopback。
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/TTL/错误和最近告警。面板只读且无认证，默认只 bind loopback。
+
+告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽和出口 IP 变化。健康探测经 `api.ipify.org:80` 读取出口 IP，首次记录不告警，后续变化发 `exit_ip_changed`；HTTP 探测失败会回退到 443 CONNECT 健康检查。
 
 ### `tunnel up <NODE_ID>`
 
@@ -236,7 +239,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 49 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
+当前 51 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
 
 ## 文档
 

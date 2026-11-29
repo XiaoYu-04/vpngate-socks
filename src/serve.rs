@@ -21,6 +21,7 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
+use crate::alerts::{ALERT_CAPACITY, Alert, AlertStore, truncate_message};
 use crate::db::Db;
 use crate::logbuf::{self, LogRing};
 use crate::model::{Node, NodeFilter, NodeRow, SortBy};
@@ -161,6 +162,7 @@ fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/pac", get(pac_script))
+        .route("/v1/alerts", get(alerts))
         .route("/v1/nodes", get(nodes))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
@@ -419,6 +421,13 @@ async fn prewarm_tunnels(state: AppState, countries: Vec<String>) {
             }
         }
         if !warmed {
+            state.manager.alert(
+                "warning",
+                "prewarm_exhausted",
+                None,
+                None,
+                format!("prewarm exhausted {PREWARM_ATTEMPTS} attempts for {country}"),
+            );
             tracing::warn!(%country, "prewarm exhausted attempts");
         }
     }
@@ -426,6 +435,19 @@ async fn prewarm_tunnels(state: AppState, countries: Vec<String>) {
 
 async fn list_tunnels(State(state): State<AppState>) -> Json<Vec<TunnelDto>> {
     Json(state.manager.list())
+}
+
+#[derive(Debug, Deserialize)]
+struct AlertsQuery {
+    limit: Option<usize>,
+}
+
+async fn alerts(
+    State(state): State<AppState>,
+    Query(query): Query<AlertsQuery>,
+) -> Json<Vec<Alert>> {
+    let limit = query.limit.unwrap_or(100).clamp(1, ALERT_CAPACITY);
+    Json(state.manager.recent_alerts(limit))
 }
 
 #[derive(Debug, Deserialize)]
@@ -514,6 +536,7 @@ struct Manager {
     db_path: PathBuf,
     max_tunnels: usize,
     metrics: Metrics,
+    alerts: AlertStore,
     state: Mutex<ManagerState>,
 }
 
@@ -544,6 +567,7 @@ struct TunnelRecord {
     endpoint: Option<SocketAddr>,
     direct: SocketAddr,
     dns: Option<Ipv4Addr>,
+    exit_ip: Option<String>,
     created_at: i64,
     expires_at: i64,
     activity: Arc<AtomicI64>,
@@ -584,6 +608,7 @@ struct TunnelDto {
     socks5: Option<String>,
     direct: Option<String>,
     dns: Option<String>,
+    exit_ip: Option<String>,
     created_at: i64,
     expires_at: i64,
     last_used_at: i64,
@@ -605,6 +630,7 @@ impl From<&TunnelRecord> for TunnelDto {
             socks5: record.endpoint.map(|endpoint| endpoint.to_string()),
             direct: Some(record.direct.to_string()),
             dns: record.dns.map(|dns| dns.to_string()),
+            exit_ip: record.exit_ip.clone(),
             created_at: record.created_at,
             expires_at: record.expires_at,
             last_used_at: record
@@ -631,6 +657,7 @@ impl Manager {
             db_path,
             max_tunnels,
             metrics: Metrics::default(),
+            alerts: AlertStore::new(),
             state: Mutex::new(ManagerState {
                 tunnels: HashMap::new(),
                 blacklist: HashMap::new(),
@@ -664,9 +691,19 @@ impl Manager {
                     )
                 })
                 .collect();
-            let id = choose_lru(&entries).ok_or_else(|| {
-                ApiError::conflict("maximum tunnels reached and no running tunnel can be evicted")
-            })?;
+            let Some(id) = choose_lru(&entries) else {
+                drop(state);
+                self.alert(
+                    "warning",
+                    "capacity_blocked",
+                    None,
+                    None,
+                    "maximum tunnels reached and no running tunnel can be evicted",
+                );
+                return Err(ApiError::conflict(
+                    "maximum tunnels reached and no running tunnel can be evicted",
+                ));
+            };
             let record = state
                 .tunnels
                 .get_mut(&id)
@@ -687,6 +724,16 @@ impl Manager {
             Err(_) => return Err(ApiError::timeout("LRU eviction timed out")),
         }
         self.metrics.evicted.fetch_add(1, Ordering::Relaxed);
+        self.alert(
+            "warning",
+            "capacity_eviction",
+            Some(&id),
+            None,
+            format!(
+                "maximum tunnels reached ({}); evicted least recently used tunnel",
+                self.max_tunnels
+            ),
+        );
         tracing::info!(tunnel = %id, "evicted LRU tunnel");
         Ok(())
     }
@@ -743,6 +790,7 @@ impl Manager {
                 endpoint: None,
                 direct,
                 dns: None,
+                exit_ip: None,
                 created_at,
                 expires_at: created_at.saturating_add(ttl_secs),
                 activity,
@@ -797,23 +845,64 @@ impl Manager {
         record.health_failures = 0;
         record.last_probe_at = None;
         record.last_error = None;
+        record.exit_ip = None;
         Ok(())
     }
 
-    fn note_probe(&self, id: &str, ok: bool, error: Option<String>) {
+    fn note_probe(&self, id: &str, ok: bool, exit_ip: Option<String>, error: Option<String>) {
         self.metrics.probes.fetch_add(1, Ordering::Relaxed);
         if !ok {
             self.metrics.probe_failures.fetch_add(1, Ordering::Relaxed);
         }
-        let mut state = self.lock();
-        if let Some(record) = state.tunnels.get_mut(id) {
-            record.health_failures = if ok {
-                0
-            } else {
-                record.health_failures.saturating_add(1)
-            };
-            record.last_probe_at = Some(now_unix());
-            record.last_error = error;
+
+        let mut exit_change = None;
+        let mut health_alert = None;
+        {
+            let mut state = self.lock();
+            if let Some(record) = state.tunnels.get_mut(id) {
+                if let Some(exit_ip) = exit_ip {
+                    if let Some(previous) = &record.exit_ip {
+                        if previous != &exit_ip {
+                            exit_change =
+                                Some((record.node_id.clone(), previous.clone(), exit_ip.clone()));
+                        }
+                    }
+                    record.exit_ip = Some(exit_ip);
+                }
+                record.health_failures = if ok {
+                    0
+                } else {
+                    record.health_failures.saturating_add(1)
+                };
+                record.last_probe_at = Some(now_unix());
+                let message = error.clone().unwrap_or_else(|| "probe failed".to_owned());
+                record.last_error = error;
+                if !ok && record.health_failures == HEALTH_FAILURE_THRESHOLD {
+                    health_alert = Some((record.node_id.clone(), message));
+                }
+            }
+        }
+
+        if let Some((node, previous, current)) = exit_change {
+            self.alert(
+                "warning",
+                "exit_ip_changed",
+                Some(id),
+                Some(&node),
+                format!("exit IP changed from {previous} to {current}"),
+            );
+        }
+        if let Some((node, message)) = health_alert {
+            self.alert(
+                "warning",
+                "health_failures",
+                Some(id),
+                Some(&node),
+                format!(
+                    "{} consecutive health failures: {message}",
+                    HEALTH_FAILURE_THRESHOLD
+                ),
+            );
         }
     }
 
@@ -930,6 +1019,24 @@ impl Manager {
         self.lock().tunnels.len() < self.max_tunnels
     }
 
+    fn alert(
+        &self,
+        severity: &'static str,
+        code: &'static str,
+        tunnel: Option<&str>,
+        node: Option<&str>,
+        message: impl Into<String>,
+    ) {
+        let message = truncate_message(message);
+        self.alerts
+            .push(severity, code, tunnel, node, message.clone());
+        tracing::warn!(severity, code, tunnel, node, message, "alert");
+    }
+
+    fn recent_alerts(&self, limit: usize) -> Vec<Alert> {
+        self.alerts.snapshot(limit)
+    }
+
     fn endpoints(&self) -> HashMap<String, SocketAddr> {
         let state = self.lock();
         state
@@ -980,6 +1087,12 @@ impl Manager {
         out.push_str("# HELP vpngate_socks_blacklisted_nodes Nodes in the health blacklist\n");
         out.push_str("# TYPE vpngate_socks_blacklisted_nodes gauge\n");
         out.push_str(&format!("vpngate_socks_blacklisted_nodes {blacklisted}\n"));
+        out.push_str("# HELP vpngate_socks_alerts_total Alerts emitted\n");
+        out.push_str("# TYPE vpngate_socks_alerts_total counter\n");
+        out.push_str(&format!(
+            "vpngate_socks_alerts_total {}\n",
+            self.alerts.total()
+        ));
         for (name, help, value) in [
             (
                 "vpngate_socks_tunnels_created_total",
@@ -1213,6 +1326,13 @@ async fn supervise(
                 manager.blacklist(&node.meta.id, BLACKLIST_TTL_SECS);
                 replacements += 1;
                 if replacements > MAX_REPLACEMENTS {
+                    manager.alert(
+                        "critical",
+                        "replacement_limit",
+                        Some(&id),
+                        Some(&node.meta.id),
+                        "replacement limit reached",
+                    );
                     tracing::warn!(tunnel = %id, "replacement limit reached");
                     break;
                 }
@@ -1226,6 +1346,13 @@ async fn supervise(
             }
             Err(error) => {
                 if initial {
+                    manager.alert(
+                        "warning",
+                        "node_start_failed",
+                        Some(&id),
+                        Some(&node.meta.id),
+                        error.to_string(),
+                    );
                     manager.blacklist(&node.meta.id, BLACKLIST_TTL_SECS);
                     if let Some(sender) = ready_tx.take() {
                         let _ = sender.send(Err(ApiError::internal(error)));
@@ -1235,6 +1362,13 @@ async fn supervise(
                 manager.blacklist(&node.meta.id, BLACKLIST_TTL_SECS);
                 replacements += 1;
                 if replacements > MAX_REPLACEMENTS {
+                    manager.alert(
+                        "critical",
+                        "replacement_limit",
+                        Some(&id),
+                        Some(&node.meta.id),
+                        "replacement limit reached",
+                    );
                     break;
                 }
                 match replacement_for(&manager, &id, &node).await {
@@ -1264,10 +1398,29 @@ async fn replacement_for(
     {
         Ok((new_node, new_normalized)) => {
             if let Err(error) = manager.mark_replacing(id, &new_node) {
+                if error.status != StatusCode::CONFLICT {
+                    manager.alert(
+                        "warning",
+                        "replacement_failed",
+                        Some(id),
+                        Some(&new_node.meta.id),
+                        error.to_string(),
+                    );
+                }
                 tracing::warn!(tunnel = %id, %error, "tunnel disappeared before replacement");
                 return None;
             }
             manager.metrics.replacements.fetch_add(1, Ordering::Relaxed);
+            manager.alert(
+                "warning",
+                "node_replaced",
+                Some(id),
+                Some(&node.meta.id),
+                format!(
+                    "replacing unhealthy node {} with {}",
+                    node.meta.id, new_node.meta.id
+                ),
+            );
             tracing::info!(
                 tunnel = %id,
                 old = %node.meta.id,
@@ -1277,6 +1430,13 @@ async fn replacement_for(
             Some((new_node, new_normalized))
         }
         Err(error) => {
+            manager.alert(
+                "critical",
+                "replacement_exhausted",
+                Some(id),
+                Some(&node.meta.id),
+                error.to_string(),
+            );
             tracing::warn!(tunnel = %id, %error, "no replacement node available");
             None
         }
@@ -1300,12 +1460,12 @@ async fn health_loop(
         }
 
         let result = timeout(PROBE_TIMEOUT, probe(probe_addr, credentials.as_deref())).await;
-        let (ok, error) = match result {
-            Ok(Ok(())) => (true, None),
-            Ok(Err(error)) => (false, Some(error.to_string())),
-            Err(_) => (false, Some("probe timed out".to_owned())),
+        let (ok, exit_ip, error) = match result {
+            Ok(Ok(exit_ip)) => (true, exit_ip.map(|ip| ip.to_string()), None),
+            Ok(Err(error)) => (false, None, Some(error.to_string())),
+            Err(_) => (false, None, Some("probe timed out".to_owned())),
         };
-        manager.note_probe(&id, ok, error);
+        manager.note_probe(&id, ok, exit_ip, error);
 
         if ok {
             failures = 0;
@@ -1324,7 +1484,52 @@ async fn health_loop(
     }
 }
 
-async fn probe(endpoint: SocketAddr, credentials: Option<&Credentials>) -> Result<()> {
+async fn probe(endpoint: SocketAddr, credentials: Option<&Credentials>) -> Result<Option<IpAddr>> {
+    match probe_http(endpoint, credentials).await {
+        Ok(exit_ip) => Ok(exit_ip),
+        Err(http_error) => {
+            probe_connect(endpoint, credentials, 443)
+                .await
+                .with_context(|| format!("HTTP exit-IP probe failed: {http_error}"))?;
+            Ok(None)
+        }
+    }
+}
+
+async fn probe_http(
+    endpoint: SocketAddr,
+    credentials: Option<&Credentials>,
+) -> Result<Option<IpAddr>> {
+    let mut stream = open_proxy(endpoint, credentials, 80).await?;
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    match timeout(Duration::from_secs(3), stream.read_to_end(&mut response)).await {
+        Ok(Ok(_)) => {}
+        _ => return Ok(None),
+    }
+    let text = String::from_utf8_lossy(&response);
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+    Ok(body
+        .split_whitespace()
+        .find_map(|token| token.parse::<IpAddr>().ok()))
+}
+
+async fn probe_connect(
+    endpoint: SocketAddr,
+    credentials: Option<&Credentials>,
+    port: u16,
+) -> Result<()> {
+    let _ = open_proxy(endpoint, credentials, port).await?;
+    Ok(())
+}
+
+async fn open_proxy(
+    endpoint: SocketAddr,
+    credentials: Option<&Credentials>,
+    target_port: u16,
+) -> Result<TcpStream> {
     let mut stream = TcpStream::connect(endpoint).await?;
     let method = if credentials.is_some() { 0x02 } else { 0x00 };
     stream.write_all(&[5, 1, method]).await?;
@@ -1353,7 +1558,7 @@ async fn probe(endpoint: SocketAddr, credentials: Option<&Credentials>) -> Resul
     let mut request = Vec::with_capacity(7 + domain.len());
     request.extend_from_slice(&[5, 1, 0, 3, domain.len() as u8]);
     request.extend_from_slice(domain);
-    request.extend_from_slice(&443u16.to_be_bytes());
+    request.extend_from_slice(&target_port.to_be_bytes());
     stream.write_all(&request).await?;
 
     let mut header = [0u8; 4];
@@ -1376,7 +1581,7 @@ async fn probe(endpoint: SocketAddr, credentials: Option<&Credentials>) -> Resul
     };
     let mut rest = vec![0u8; address_len + 2];
     stream.read_exact(&mut rest).await?;
-    Ok(())
+    Ok(stream)
 }
 
 async fn wait_stop(mut rx: watch::Receiver<bool>) {

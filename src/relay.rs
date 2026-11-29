@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,16 +67,18 @@ impl Relay {
             activity,
         } = self;
 
-        if let (Some(udp_client), Some(udp_upstream), Some(udp_source)) =
+        let _udp_guard = if let (Some(udp_client), Some(udp_upstream), Some(udp_source)) =
             (udp_client, udp_upstream, udp_source)
         {
             let activity = activity.clone();
-            tokio::spawn(async move {
+            Some(AbortOnDrop(tokio::spawn(async move {
                 if let Err(error) = run_udp(udp_client, udp_upstream, udp_source, activity).await {
                     tracing::warn!(%error, "UDP relay stopped");
                 }
-            });
-        }
+            })))
+        } else {
+            None
+        };
 
         loop {
             let (mut client, peer) = listener.accept().await.context("accept relay client")?;
@@ -97,6 +100,14 @@ impl Relay {
                 }
             });
         }
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
