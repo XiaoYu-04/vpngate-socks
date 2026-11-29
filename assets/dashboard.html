@@ -291,6 +291,7 @@
       </div>
       <button id="node-refresh" class="primary" type="submit">刷新列表</button>
       <button id="node-measure-all" class="primary" type="button">一键测连接</button>
+      <button id="node-fetch" class="primary" type="button">从 VPN Gate 获取</button>
     </form>
     <div class="table-wrap">
       <table>
@@ -577,6 +578,33 @@ async function measureVpnGate() {
     result.textContent = error.message;
   } finally {
     button.disabled = false;
+  }
+}
+
+async function fetchNodeCatalog() {
+  if (measuringAll) return;
+  const button = $("node-fetch");
+  const refreshButton = $("node-refresh");
+  const measureButton = $("node-measure-all");
+  const status = $("node-status");
+  button.disabled = true;
+  refreshButton.disabled = true;
+  measureButton.disabled = true;
+  status.className = "node-status";
+  status.textContent = "正在从 VPN Gate 获取…";
+  try {
+    const response = await authorizedFetch("/v1/nodes/fetch", { method: "POST" });
+    if (!response.ok) throw new Error(await apiError(response, "获取节点"));
+    const body = await response.json();
+    await loadNodes();
+    status.textContent = `已获取 ${body.node_count} 个节点（${body.duration_ms} ms）`;
+  } catch (error) {
+    status.className = "node-status error";
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+    refreshButton.disabled = false;
+    measureButton.disabled = false;
   }
 }
 
@@ -959,6 +987,7 @@ $("node-filter").addEventListener("submit", (event) => {
   loadNodes();
 });
 $("node-measure-all").addEventListener("click", measureAllNodes);
+$("node-fetch").addEventListener("click", fetchNodeCatalog);
 $("vpngate-latency").addEventListener("click", measureVpnGate);
 $("refresh").addEventListener("click", refresh);
 $("token").addEventListener("click", () => {

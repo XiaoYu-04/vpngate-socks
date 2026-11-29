@@ -15,7 +15,7 @@ use axum::http::{
 };
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -105,6 +105,7 @@ pub async fn run(
     let state = AppState {
         manager: manager.clone(),
         create_lock: Arc::new(AsyncMutex::new(())),
+        fetch_lock: Arc::new(AsyncMutex::new(())),
         auth_file,
         credentials,
         pac,
@@ -246,6 +247,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/pac", get(pac_script))
         .route("/v1/alerts", get(alerts))
         .route("/v1/nodes", get(nodes))
+        .route("/v1/nodes/fetch", post(refresh_nodes))
         .route("/v1/nodes/{id}/latency", get(node_latency))
         .route("/v1/vpngate/latency", get(vpngate_latency))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
@@ -258,6 +260,7 @@ fn router(state: AppState) -> Router {
 struct AppState {
     manager: Arc<Manager>,
     create_lock: Arc<AsyncMutex<()>>,
+    fetch_lock: Arc<AsyncMutex<()>>,
     auth_file: Option<PathBuf>,
     credentials: Option<Arc<Credentials>>,
     pac: Option<Arc<PacConfig>>,
@@ -357,6 +360,39 @@ async fn nodes(
     .map_err(ApiError::internal)?;
 
     Ok(Json(rows))
+}
+
+#[derive(Debug, Serialize)]
+struct NodeFetchResult {
+    node_count: i64,
+    duration_ms: i64,
+    fetched_at: i64,
+    source: String,
+}
+
+async fn refresh_nodes(State(state): State<AppState>) -> Result<Json<NodeFetchResult>, ApiError> {
+    let _guard = state.fetch_lock.lock().await;
+    let source = crate::api::API_URL;
+    let started = Instant::now();
+    let nodes = crate::api::fetch_nodes(source, Duration::from_secs(30))
+        .await
+        .map_err(ApiError::internal)?;
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let db_path = state.manager.db_path.clone();
+    let source_owned = source.to_owned();
+    let run = tokio::task::spawn_blocking(move || {
+        let mut db = Db::open(&db_path)?;
+        db.replace_all(&nodes, &source_owned, duration_ms)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::internal)?;
+    Ok(Json(NodeFetchResult {
+        node_count: run.node_count,
+        duration_ms: run.duration_ms,
+        fetched_at: run.fetched_at,
+        source: run.source,
+    }))
 }
 
 #[derive(Debug, Serialize)]
