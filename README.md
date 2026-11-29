@@ -1,10 +1,10 @@
 # vpngate-socks
 
-把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。**M1：单隧道前台模式已跑通**。
+把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。**M1 已完成，M2 控制面进行中**。
 
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
-- **M2**：`serve` 控制面、8 隧道池、健康检查、systemd（未开始）。
+- **M2**：`serve` 已支持 `/healthz`、`/v1/nodes`、`/v1/tunnels` create/list/delete、slot/relay 池（最多 8）；TTL/LRU、健康检查、systemd 待做。
 
 ## 状态
 
@@ -12,10 +12,10 @@
 |---|---|---|
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
-| M2 | 控制面、8 隧道池、健康检查、systemd | 未开始 |
+| M2 | 控制面、8 隧道池、健康检查、systemd | 进行中：serve + CRUD/池 |
 | M3 | UDP ASSOCIATE、RFC1929、PAC、指标 | 未开始 |
 
-M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；`tunnel down/list` 和池化调度属于 M2。
+M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete。TTL/LRU、健康探测和 systemd 仍在 M2 后续。
 
 设计决策：外置 `openvpn` 二进制、每隧道一个 netns、v1 只做 TCP CONNECT、无认证、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
@@ -59,7 +59,26 @@ press Ctrl-C to stop
 
 实测这个节点入口是 `219.100.37.9`，出口是 `219.100.37.233`；出口 IP 不一定等于入口 IP（节点侧可能有 NAT/转发）。
 
-默认数据库是当前目录的 `vpngate.db`，用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖。M1 以 root 运行 `tunnel up`，建议用 root 可读写的数据库路径；M2 改为专用 service user + capabilities。
+M2 控制面（当前部分）：
+
+```bash
+sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
+  serve --listen 127.0.0.1:8080
+
+# 另一个终端
+curl -sS http://127.0.0.1:8080/healthz
+curl -sS 'http://127.0.0.1:8080/v1/nodes?country=JP&proto=tcp&limit=2'
+curl -sS -X POST http://127.0.0.1:8080/v1/tunnels \
+  -H 'content-type: application/json' \
+  -d '{"node_id":"219.100.37.9:443"}'
+# 返回 {"id":"t1","socks5":"127.0.0.1:20001",...}
+curl -sS http://127.0.0.1:8080/v1/tunnels
+curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
+```
+
+`POST /v1/tunnels` 支持 `{"node_id":...}` 或 `{"country":"JP","proto":"tcp","slot":2}`。创建需要 root（netns/openvpn）；`/healthz` 和 `/v1/nodes` 不需要。SIGINT/SIGTERM 会停止所有隧道并清理。
+
+默认数据库是当前目录的 `vpngate.db`，用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖。M1/M2 创建隧道以 root 运行，建议用 root 可读写的数据库路径；专用 service user + capabilities 还在 M2 后续。
 
 ## CLI
 
@@ -98,6 +117,27 @@ press Ctrl-C to stop
 ### `nodes stats`
 
 显示总数、最近一次抓取、按国家/协议分布。
+
+### `serve`
+
+运行本地 HTTP 控制面。
+
+| 选项 | 说明 |
+|---|---|
+| `--listen ADDR` | 默认 `127.0.0.1:8080` |
+| `--max-tunnels N` | 1..8，默认 8 |
+
+已实现端点：
+
+| 方法/路径 | 说明 |
+|---|---|
+| `GET /healthz` | 健康检查 |
+| `GET /v1/nodes?country=JP&proto=tcp&limit=20` | 查询节点缓存 |
+| `GET /v1/tunnels` | 列出隧道与端点 |
+| `POST /v1/tunnels` | 创建隧道 |
+| `DELETE /v1/tunnels/{id}` | 停止并清理隧道 |
+
+`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`；暂不支持 `ttl_sec`。最多 8 个并发隧道，slot/relay 端口自动分配。
 
 ### `tunnel up <NODE_ID>`
 
@@ -156,7 +196,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 34 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/错误码、relay、netns 地址规划、DNS 解析、schema 版本保护。
+当前 37 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/错误码、relay、netns 地址规划、slot 分配、DNS 解析、schema 版本保护。
 
 ## 文档
 
@@ -166,9 +206,9 @@ cargo test
 
 ## 安全与合规
 
-M0 没有网络监听，也不会执行节点配置。M1：
+M0 没有网络监听，也不会执行节点配置。M1/M2：
 
-- relay 只 bind `127.0.0.1`，agent 只 bind veth 地址；v1 无 SOCKS5 认证，不要暴露到 LAN/公网。
+- relay/API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；v1 无 SOCKS5/API 认证，不要暴露到 LAN/公网。
 - 公共节点不可信：出口能看到流量元数据、明文 HTTP/DNS、SNI，能注入/钓鱼；HTTPS 内容仍是端到端加密，但不要把公共节点当匿名或可信出口。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - VPN Gate 是志愿者实验项目；商用或滥用可能违反其条款，并受当地法律约束。

@@ -107,9 +107,31 @@ M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目�
 - SIGTERM 后 `ip netns list`、`ip link show vg1`、per-slot iptables 规则、运行目录全部清理；
 - 宿主网络恢复正常。
 
-## M2：服务化（尚未实现）
+## M2：服务化（进行中）
 
-以下内容是 M2 的部署目标。
+控制面 CRUD/池已实现；systemd、TTL/健康检查等仍是后续目标。
+
+### 控制面（已实现部分）
+
+```bash
+DB=/var/lib/vpngate-socks/vpngate.db
+sudo vpngate-socks --db "$DB" serve --listen 127.0.0.1:8080
+
+# 另一个终端
+curl -sS http://127.0.0.1:8080/healthz
+curl -sS 'http://127.0.0.1:8080/v1/nodes?country=JP&proto=tcp&limit=2'
+curl -sS -X POST http://127.0.0.1:8080/v1/tunnels \
+  -H 'content-type: application/json' \
+  -d '{"node_id":"219.100.37.9:443"}'
+curl -sS http://127.0.0.1:8080/v1/tunnels
+curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
+```
+
+- `serve` 默认只 bind `127.0.0.1:8080`；创建隧道需要 root，`/healthz`、`/v1/nodes` 不需要。
+- 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
+- `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`；暂不支持 `ttl_sec`。
+- 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
+- 当前没有 TTL/LRU、健康探测、启动对账、metrics、systemd；这些在 M2 后续。
 
 ### 系统用户与目录
 
@@ -120,7 +142,7 @@ sudo install -d -o vpngate-socks -g vpngate-socks -m 0700 /var/lib/vpngate-socks
 
 运行时每个隧道使用 `/run/vpngate-socks/t/<slot>/`（配置、management socket、agent stats socket、日志 ring buffer）。netns 名称 `vg<slot>`，宿主 veth 同名。
 
-### systemd unit（M2 后启用）
+### systemd unit（M2 后续启用）
 
 ```ini
 [Unit]
@@ -203,11 +225,21 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 ### M2 验收
 
-- 同时创建 8 个隧道，确认 relay 端口和 ns 地址不冲突；第 9 个按策略拒绝或触发 LRU。
-- 删除/过期隧道后 netns、veth、iptables 规则全部清理。
-- 杀掉一个 openvpn，健康检查标记失败并换节点，其余隧道不受影响。
-- `systemctl restart vpngate-socks` 后无孤儿，自动对账成功。
-- 8 个隧道同时探测，记录握手延迟和失败率；据此调整上限。
+当前已验收：
+
+- API 创建真实隧道，返回 `id/socks5/direct/dns`；SOCKS5 出口可用。
+- `GET /v1/tunnels` 列出运行中隧道；`DELETE` 返回 204 并清理 netns/veth/iptables。
+- `country` 参数已走通选节点路径；本次节点 auth failure 时清理正确，成功建链待复测。
+- 同一节点重复创建由 manager 拒绝（代码路径，未做并发压测）。
+- `serve` SIGTERM 后停止所有隧道，无 netns/veth/iptables/运行目录残留。
+- 控制面默认只 bind `127.0.0.1`。
+
+待验收：
+
+- 8 个隧道并发；第 9 个按策略拒绝或 LRU。
+- TTL 到期回收、健康探测/黑名单/换节点。
+- `systemctl restart vpngate-socks` 后自动对账。
+- 8 个隧道同时探测，记录握手延迟和失败率。
 
 ### 观测
 
@@ -228,8 +260,8 @@ M2 计划：
 
 ## 安全清单
 
-- M1 relay 只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
-- v1 无 SOCKS5 认证；不要暴露到 LAN/公网。需要暴露时先加 RFC1929 和防火墙。
+- M1/M2 relay 和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
+- v1 无 SOCKS5/API 认证；不要暴露到 LAN/公网。需要暴露时先加认证和防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - 只给服务 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`，不要给完整 root；配置/密钥文件 `0600`。
@@ -245,5 +277,7 @@ M2 计划：
 | `CONNECTED` 但探测失败 | 节点限制探测目标、DNS 失败 | 换 probe fallback；检查 pushed DNS |
 | curl 返回宿主 IP | 默认路由/relay 绑定错误，kill switch 失效 | 立即停止隧道；检查 ns 路由和 relay 目标 |
 | 隧道建立但无流量 | NAT/FORWARD 规则缺失或被 Docker 覆盖 | M1 检查 per-slot 规则；M2 检查 `VPNGATE_SOCKS_NAT`/`VPNGATE_SOCKS_FWD` 顺序 |
+| API `409` | slot 已用、同一节点已活跃、达到 8 个上限 | 换 slot/node 或先 DELETE |
+| API `504` | 启动/停止超时 | 检查 openvpn 日志和残留 netns；DELETE 重试 |
 | 端口冲突 | relay 端口被占用 | 换 slot/端口；启动失败要显式报错 |
 | M1 前台崩溃/清理失败 | 未收到 SIGINT/SIGTERM，或进程组未杀干净 | 手工杀 pgid，删除 `vg*` netns/veth 和 per-slot iptables 规则；M2 启动对账 |

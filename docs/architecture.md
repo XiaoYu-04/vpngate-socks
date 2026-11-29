@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分，以及 M2/M3 的目标设计。M1 是前台单隧道；M2/M3 内容标注为设计。
+本文描述 M0/M1 已实现的部分，以及 M2 控制面（进行中）和 M3 的目标设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池已实现，TTL/健康检查/systemd 仍待做。
 
 ## 目标与非目标
 
@@ -28,9 +28,9 @@ v1 非目标：
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
 | 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay | 兼容只认 `localhost:port` 的工具；直连地址保留 |
-| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum | M1 先跑通单隧道；M2 加池/API |
+| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池；TTL/健康检查待做 |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
-| 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数 M2 采集 |
+| 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发，不预热 | 先验证稳定性；M2 按需创建，TTL/LRU 回收 |
 | 协议 | v1 只做 TCP CONNECT，无认证 | 先打通数据面；UDP/认证后置 |
@@ -69,16 +69,24 @@ CLI: nodes list / nodes stats
 - `tunnel up <node-id>` 前台创建 netns/veth，启动 openvpn 和 agent，退出时清理。
 - 模块：`openvpn`（配置白名单）、`netns`（netns/veth/NAT）、`tunnel`（生命周期）、`socks5`（agent）、`relay`。
 - 已真实验收：入口 `219.100.37.9`，SOCKS5 出口 `219.100.37.233`；pushed DNS `10.233.254.254`；tun down 后请求失败；SIGTERM 清理 netns/veth/iptables/运行目录。
-- M1 只支持一个前台进程；`down/list`、启动对账、8 隧道池、HTTP API 属于 M2。
+- M1 只支持一个前台进程；M2 已加 serve/CRUD/池；TTL、健康检查、启动对账仍待做。
 
-## 拓扑（M1 已实现）
+## M2：控制面（进行中）
+
+- `serve` 是 axum HTTP 控制面，默认 bind `127.0.0.1:8080`。
+- 已实现：`GET /healthz`、`GET /v1/nodes`、`GET/POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`。
+- 已实现：内存 manager、slot/relay 池（最多 8）、按 `node_id` 或 `country` 选节点、启动/停止 oneshot、SIGTERM 全局清理。
+- 已验收：API 按 `node_id` 创建真实隧道、SOCKS5 出口、DELETE 清理、服务 SIGTERM 后无 netns/iptables 残留；`country` 选节点路径在节点 auth failure 时清理正确。
+- 待做：TTL/LRU、健康探测/黑名单/重启、启动对账、Prometheus、日志 ring buffer、systemd unit、8 并发压测。
+
+## 拓扑（M1/M2 已实现）
 
 ```mermaid
 flowchart LR
   C["客户端"]
   subgraph HOST["宿主 Linux"]
     R["vpngate-socks relay<br/>127.0.0.1:2000N"]
-    CTL["tunnel up<br/>netns / openvpn / relay"]
+    CTL["serve / tunnel up<br/>netns / openvpn / relay"]
     subgraph NS["netns vgN"]
       A["vpngate-socks agent<br/>10.200.N.2:1080"]
       T["tun0"]
@@ -101,7 +109,7 @@ flowchart LR
   CTL -.->|"netns / 进程 / 路由"| A
 ```
 
-M1 已实现图中的 relay、agent、netns 和 openvpn；`serve`/HTTP API/8 隧道池是 M2。
+M1 的 `tunnel up` 和 M2 的 `serve` 共用图中的 relay、agent、netns 和 openvpn；M2 已实现 CRUD/池，健康检查/调度仍待做。
 
 ## 地址与端口规划
 
@@ -155,23 +163,26 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 
 ## 组件
 
-### `vpngate-socks serve`（M2）
+### `vpngate-socks serve`（M2，进行中）
 
-- REST API，bind `127.0.0.1:8080`。
-- 管理隧道状态机、slot/IP 池、端口分配、TTL/LRU。
-- 每个隧道的 relay listener。
-- 启动对账：扫描 `vg*` netns、进程 cmdline/starttime，清理孤儿。
-- SQLite 只做节点缓存和历史；活跃状态以 netns/进程为准。
+- axum HTTP API，默认 bind `127.0.0.1:8080`。
+- 内存 manager：`starting` / `running` / `stopping`，最多 8 个隧道。
+- slot/relay 池：`10.200.<slot>.0/30`、`127.0.0.1:(20000+slot)`；同一节点不允许重复活跃。
+- `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`；创建需要 root。
+- SIGTERM 停止 HTTP server，然后停止所有隧道并清理。
+- 待做：TTL/LRU、健康探测/黑名单/重启、启动对账、metrics、systemd。
 
-计划中的 API：
+已实现 API：
 
 ```text
-POST   /v1/tunnels        {country?, node_id?, ttl_sec?}
-GET    /v1/tunnels
-DELETE /v1/tunnels/{id}
-GET    /v1/nodes?country=JP&proto=tcp&limit=20
 GET    /healthz
+GET    /v1/nodes?country=JP&proto=tcp&limit=20
+GET    /v1/tunnels
+POST   /v1/tunnels        {node_id? | country?, proto?, slot?}
+DELETE /v1/tunnels/{id}
 ```
+
+`POST` 暂不支持 `ttl_sec`；未知字段会被拒绝。
 
 ### `vpngate-socks agent`（M1，已实现）
 
@@ -186,7 +197,7 @@ GET    /healthz
 
 - `127.0.0.1:2000N` → `10.200.N.2:1080` 的纯 TCP 字节转发。
 - 不解析 SOCKS5，避免两份协议逻辑。
-- agent stats socket 提供活跃连接数；LRU 在 M2 使用。
+- agent stats socket 提供活跃连接数；LRU 待做。
 
 ### openvpn（M1，已实现）
 
@@ -207,9 +218,9 @@ Failed/Degraded → 重启 ≤2 次（指数退避）→ 仍失败则黑名单 +
 任意状态 → Stopping → 清理
 ```
 
-- M1 只有 Starting → Connected → Running → Stopping；上面的 Degraded/探测/重启是 M2 目标。
+- M1/M2 的状态只有 Starting → Connected → Running → Stopping；上面的 Degraded/探测/重启是 M2 后续。
 - 就绪信号：management socket 的 `>STATE:...,CONNECTED,SUCCESS`。
-- M1 写 `openvpn.log`/`agent.log`；M2 再加 ring buffer 和 `GET /v1/tunnels/{id}/logs`。
+- M1/M2 写 `openvpn.log`/`agent.log`；日志 ring buffer 和 `GET /v1/tunnels/{id}/logs` 待做。
 - 握手超时 30 秒；健康探测（M2）超时 5 秒。
 - 清理顺序：relay → agent → openvpn 进程组（TERM/KILL）→ 删除 iptables 规则 → 删除 veth/netns → 删除运行目录。
 - netns 里还有进程时，`ip netns del` 不会杀进程；必须先杀 pgid。
@@ -246,9 +257,9 @@ ISRG Root X1。按这个 profile，OpenVPN 2.6+ 可直接连接（实测 2.7.0�
 pin 版本并做 smoke test。多数节点是 TCP（采样中 90+/97），TCP-over-TCP 在
 丢包下性能会塌，批量流量优先 UDP 节点。
 
-## 节点选择与健康（M2 设计）
+## 节点选择与健康（M2：部分实现）
 
-M1 由用户在 `nodes list` 中手动选节点；下面的自动评分和探测是 M2。
+M2 已实现按 `country`/`proto` 从缓存选节点；自动健康探测、评分和黑名单待做。M1 由用户手动选节点。
 
 - 缓存 API 的 `Score`、`Ping`、`Speed`、`NumVpnSessions`、`Uptime`。
 - 过滤：国家、协议、端口 443、最低 Speed、最高 Ping、失败黑名单。
@@ -266,7 +277,8 @@ M1 由用户在 `nodes list` 中手动选节点；下面的自动评分和探测
 | openvpn 退出 | tun 消失，ns 内无默认路由；连接失败，不回落到物理网卡 |
 | tun 被 down | 默认路由失效；已有连接断开，新连接失败 |
 | agent 崩溃 | tunnel 进程收到退出事件并清理；M2 负责重启/换节点 |
-| 控制面崩溃 | M1 可能残留 netns/规则，需手工清理；M2 启动对账按 cmdline/starttime 清理 |
+| 控制面崩溃 | M1/M2 可能残留 netns/规则，需手工清理；启动对账待做 |
+| serve SIGTERM | 停止所有隧道，删除 iptables/veth/netns/运行目录（已验收） |
 | Ctrl-C / SIGTERM | 停止 relay/agent/openvpn，删除 iptables/veth/netns/运行目录 |
 | API 返回空/格式变 | 解析为空 → 拒绝替换；旧缓存保留 |
 | DNS 查询失败 | SOCKS5 返回错误；不回退宿主 resolver |
@@ -275,9 +287,10 @@ M1 由用户在 `nodes list` 中手动选节点；下面的自动评分和探测
 
 ## 限制
 
-- M1：一个前台隧道；M2：8 个并发，slot 1..254。
+- M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
-- M1 无 `tunnel down/list`、无启动对账；前台进程崩溃后需手工清理。
+- M2 暂无 TTL/LRU、健康探测、启动对账、metrics、systemd；进程崩溃后需手工清理。
+- M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
 - 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。

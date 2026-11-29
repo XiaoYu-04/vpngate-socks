@@ -46,32 +46,42 @@ sudo kill -TERM <control-pid>
 
 M1 未做（移入 M2）：
 
-- `tunnel down/list` 与常驻 daemon。
-- 启动对账/孤儿清理；当前依赖前台进程的 SIGINT/SIGTERM 清理。
-- 8 隧道池、健康检查、HTTP API、systemd。
+- 常驻 daemon 与 HTTP API（M2 已实现基础 CRUD/池）。
+- 启动对账/孤儿清理；当前依赖前台进程或 `serve` 的 SIGINT/SIGTERM 清理。
+- TTL/LRU、健康检查、systemd 仍待做。
 
-## M2：服务化
+## M2：控制面（进行中）
 
-目标：8 个并发隧道、控制面、健康检查、systemd。
+目标：常驻 `serve`、最多 8 个隧道、健康检查、systemd。
 
-- [ ] `vpngate-socks serve`：axum REST，bind `127.0.0.1:8080`
-- [ ] `POST/GET/DELETE /v1/tunnels`；`GET /v1/nodes`
-- [ ] `tunnel down` / `tunnel list` 或等价的服务端 API
-- [ ] slot/IP/端口池；TTL + LRU；第 9 个隧道按策略拒绝/回收
+已实现：
+
+- [x] `serve`：axum HTTP，默认 bind `127.0.0.1:8080`
+- [x] `GET /healthz`、`GET /v1/nodes`、`GET /v1/tunnels`、`POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`
+- [x] slot/relay 池；最多 8 个活跃；同一节点不重复活跃
+- [x] 按 `node_id` 或 `country`（可选 `proto`、`slot`）创建
+- [x] 内存 manager：starting/running/stopping；oneshot 停止信号
+- [x] SIGTERM 停止 server 后清理所有隧道；DELETE 清理 netns/veth/iptables
+- [x] 真实 API 验收：按 node_id 创建、SOCKS5 出口、DELETE、全局 SIGTERM 清理；country 选节点路径验证（auth failure 清理）
+- [x] 37 个测试；`cargo fmt --check`、严格 clippy
+
+待做：
+
+- [ ] TTL + LRU；第 9 个隧道按策略拒绝/回收
 - [ ] 健康探测：SOCKS5 → ipify/fallback；出口 IP 告警；2 次失败黑名单
 - [ ] 失败重启 ≤2 次，指数退避，再失败换节点
-- [ ] 启动对账、优雅关闭、规则清理
-- [ ] systemd unit + caps + NAT 规则；`LimitNOFILE`
+- [ ] 启动对账、孤儿清理
+- [ ] systemd unit + caps + NAT 参考 chain；`LimitNOFILE`
 - [ ] Prometheus 指标 + 每隧道日志 ring buffer
-- [ ] 控制面 API 测试 + 端到端测试（本地假 openvpn 或真实节点）
+- [ ] 8 个隧道并发压测
+- [ ] 控制面 API 认证（v1 仍只 bind loopback，无认证）
 
-验收：
+M2 当前验收：
 
-1. 同时创建 8 个隧道，端点都可访问且互不串流。
-2. 删除/过期隧道后 netns、veth、iptables 规则全部清理。
-3. 杀掉一个 openvpn，健康检查标记失败并换节点，其余隧道不受影响。
-4. `systemctl restart vpngate-socks` 后无孤儿，自动对账成功。
-5. 控制面 bind 仅 `127.0.0.1`。
+1. 已验收：API 创建真实隧道、SOCKS5 出口、DELETE 清理。
+2. 已验收：`serve` SIGTERM 后无 netns/veth/iptables 残留。
+3. 已验收：控制面默认只 bind `127.0.0.1`。
+4. 待验收：8 隧道并发、TTL/LRU、健康探测/换节点、systemd 重启对账。
 
 ## M3：增强
 
