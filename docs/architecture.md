@@ -76,8 +76,9 @@ CLI: nodes list / nodes stats
 - `serve` 是 axum HTTP 控制面，默认 bind `127.0.0.1:8080`。
 - 已实现：`GET /healthz`、`GET /v1/nodes`、`GET/POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`。
 - 已实现：内存 manager、slot/relay 池（最多 8）、按 `node_id` 或 `country` 选节点、启动/停止 oneshot、SIGTERM 全局清理。
-- 已验收：API 按 `node_id` 创建真实隧道、SOCKS5 出口、DELETE 清理、服务 SIGTERM 后无 netns/iptables 残留；`country` 选节点路径在节点 auth failure 时清理正确。
-- 待做：TTL/LRU、健康探测/黑名单/重启、启动对账、Prometheus、日志 ring buffer、systemd unit、8 并发压测。
+- 已实现：`ttl_sec`（默认 3600，1..86400）和后台 reaper；到期后停止隧道并清理。
+- 已验收：API 按 `node_id` 创建真实隧道、SOCKS5 出口、DELETE 清理、TTL 到期回收、服务 SIGTERM 后无 netns/iptables 残留；`country` 选节点路径在节点 auth failure 时清理正确。
+- 待做：LRU、健康探测/黑名单/重启、启动对账、Prometheus、日志 ring buffer、systemd unit、8 并发压测。
 
 ## 拓扑（M1/M2 已实现）
 
@@ -168,9 +169,9 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - axum HTTP API，默认 bind `127.0.0.1:8080`。
 - 内存 manager：`starting` / `running` / `stopping`，最多 8 个隧道。
 - slot/relay 池：`10.200.<slot>.0/30`、`127.0.0.1:(20000+slot)`；同一节点不允许重复活跃。
-- `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`；创建需要 root。
+- `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`；创建需要 root。
 - SIGTERM 停止 HTTP server，然后停止所有隧道并清理。
-- 待做：TTL/LRU、健康探测/黑名单/重启、启动对账、metrics、systemd。
+- 待做：LRU、健康探测/黑名单/重启、启动对账、metrics、systemd。
 
 已实现 API：
 
@@ -178,11 +179,11 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 GET    /healthz
 GET    /v1/nodes?country=JP&proto=tcp&limit=20
 GET    /v1/tunnels
-POST   /v1/tunnels        {node_id? | country?, proto?, slot?}
+POST   /v1/tunnels        {node_id? | country?, proto?, slot?, ttl_sec?}
 DELETE /v1/tunnels/{id}
 ```
 
-`POST` 暂不支持 `ttl_sec`；未知字段会被拒绝。
+`ttl_sec` 默认 3600，范围 1..86400；到期由后台 reaper 停止并清理。未知字段会被拒绝。
 
 ### `vpngate-socks agent`（M1，已实现）
 
@@ -290,7 +291,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点；自动健康探测、评�
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
-- M2 暂无 TTL/LRU、健康探测、启动对账、metrics、systemd；进程崩溃后需手工清理。
+- M2 暂无 LRU、健康探测、启动对账、metrics、systemd；进程崩溃后需手工清理。
 - M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
 - 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。

@@ -62,12 +62,13 @@ M1 未做（移入 M2）：
 - [x] 按 `node_id` 或 `country`（可选 `proto`、`slot`）创建
 - [x] 内存 manager：starting/running/stopping；oneshot 停止信号
 - [x] SIGTERM 停止 server 后清理所有隧道；DELETE 清理 netns/veth/iptables
-- [x] 真实 API 验收：按 node_id 创建、SOCKS5 出口、DELETE、全局 SIGTERM 清理；country 选节点路径验证（auth failure 清理）
-- [x] 37 个测试；`cargo fmt --check`、严格 clippy
+- [x] `ttl_sec`（默认 3600）和后台 reaper；到期停止并清理
+- [x] 真实 API 验收：按 node_id 创建、SOCKS5 出口、DELETE、TTL 到期回收、全局 SIGTERM 清理；country 选节点路径验证（auth failure 清理）
+- [x] 38 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
-- [ ] TTL + LRU；第 9 个隧道按策略拒绝/回收
+- [ ] LRU；第 9 个隧道当前按上限拒绝（TTL 已实现）
 - [ ] 健康探测：SOCKS5 → ipify/fallback；出口 IP 告警；2 次失败黑名单
 - [ ] 失败重启 ≤2 次，指数退避，再失败换节点
 - [ ] 启动对账、孤儿清理
@@ -81,7 +82,8 @@ M2 当前验收：
 1. 已验收：API 创建真实隧道、SOCKS5 出口、DELETE 清理。
 2. 已验收：`serve` SIGTERM 后无 netns/veth/iptables 残留。
 3. 已验收：控制面默认只 bind `127.0.0.1`。
-4. 待验收：8 隧道并发、TTL/LRU、健康探测/换节点、systemd 重启对账。
+4. 已验收：TTL 到期回收（10 秒 TTL，API 列表清空，netns/iptables 清理）。
+5. 待验收：8 隧道并发、LRU、健康探测/换节点、systemd 重启对账。
 
 ## M3：增强
 

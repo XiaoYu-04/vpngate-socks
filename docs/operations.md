@@ -129,9 +129,9 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 
 - `serve` 默认只 bind `127.0.0.1:8080`；创建隧道需要 root，`/healthz`、`/v1/nodes` 不需要。
 - 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
-- `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`；暂不支持 `ttl_sec`。
+- `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（默认 3600，1..86400）。
 - 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
-- 当前没有 TTL/LRU、健康探测、启动对账、metrics、systemd；这些在 M2 后续。
+- 当前没有 LRU、健康探测、启动对账、metrics、systemd；这些在 M2 后续。
 
 ### 系统用户与目录
 
@@ -231,13 +231,14 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - `GET /v1/tunnels` 列出运行中隧道；`DELETE` 返回 204 并清理 netns/veth/iptables。
 - `country` 参数已走通选节点路径；本次节点 auth failure 时清理正确，成功建链待复测。
 - 同一节点重复创建由 manager 拒绝（代码路径，未做并发压测）。
+- `ttl_sec=10` 的隧道到期后从 API 列表消失，netns/veth/iptables 清理。
 - `serve` SIGTERM 后停止所有隧道，无 netns/veth/iptables/运行目录残留。
 - 控制面默认只 bind `127.0.0.1`。
 
 待验收：
 
 - 8 个隧道并发；第 9 个按策略拒绝或 LRU。
-- TTL 到期回收、健康探测/黑名单/换节点。
+- LRU、健康探测/黑名单/换节点。
 - `systemctl restart vpngate-socks` 后自动对账。
 - 8 个隧道同时探测，记录握手延迟和失败率。
 

@@ -41,15 +41,24 @@ pub async fn run(db_path: &Path, listen: SocketAddr, max_tunnels: usize) -> Resu
         .with_context(|| format!("bind HTTP listener on {listen}"))?;
     println!("serving on http://{listen}");
 
-    axum::serve(listener, app)
+    let reaper = tokio::spawn(reap_loop(manager.clone()));
+    let server_result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = shutdown::wait().await;
         })
-        .await
-        .context("run HTTP server")?;
-
+        .await;
+    reaper.abort();
     manager.shutdown_all().await;
+    server_result.context("run HTTP server")?;
     Ok(())
+}
+
+async fn reap_loop(manager: Arc<Manager>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        interval.tick().await;
+        manager.reap_expired().await;
+    }
 }
 
 fn router(manager: Arc<Manager>) -> Router {
@@ -126,6 +135,7 @@ struct CreateTunnelRequest {
     country: Option<String>,
     proto: Option<String>,
     slot: Option<u8>,
+    ttl_sec: Option<u64>,
 }
 
 async fn create_tunnel(
@@ -155,12 +165,18 @@ async fn create_tunnel(
         .ok_or_else(|| ApiError::bad_request("node config has no remote port"))?;
     let normalized =
         openvpn::normalize(&node.config_b64, node_ip, port).map_err(ApiError::bad_request)?;
+    let ttl_secs = ttl_seconds(request.ttl_sec)?;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
-    let reserved = state
-        .manager
-        .reserve(&node, node_ip, request.slot, shutdown_tx, finished_rx)?;
+    let reserved = state.manager.reserve(
+        &node,
+        node_ip,
+        request.slot,
+        ttl_secs,
+        shutdown_tx,
+        finished_rx,
+    )?;
 
     let config = match NetnsConfig::detect(reserved.slot, node_ip, reserved.relay_port) {
         Ok(config) => config,
@@ -293,6 +309,7 @@ struct TunnelRecord {
     direct: SocketAddr,
     dns: Option<Ipv4Addr>,
     created_at: i64,
+    expires_at: i64,
     shutdown: Option<oneshot::Sender<()>>,
     finished: Option<oneshot::Receiver<()>>,
 }
@@ -327,6 +344,7 @@ struct TunnelDto {
     direct: Option<String>,
     dns: Option<String>,
     created_at: i64,
+    expires_at: i64,
 }
 
 impl From<&TunnelRecord> for TunnelDto {
@@ -343,6 +361,7 @@ impl From<&TunnelRecord> for TunnelDto {
             direct: Some(record.direct.to_string()),
             dns: record.dns.map(|dns| dns.to_string()),
             created_at: record.created_at,
+            expires_at: record.expires_at,
         }
     }
 }
@@ -375,6 +394,7 @@ impl Manager {
         node: &Node,
         node_ip: Ipv4Addr,
         requested_slot: Option<u8>,
+        ttl_secs: i64,
         shutdown: oneshot::Sender<()>,
         finished: oneshot::Receiver<()>,
     ) -> Result<Reserved, ApiError> {
@@ -404,6 +424,7 @@ impl Manager {
 
         let id = format!("t{slot}");
         let direct = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, slot, 2)), 1080);
+        let created_at = now_unix();
         state.tunnels.insert(
             id.clone(),
             TunnelRecord {
@@ -417,7 +438,8 @@ impl Manager {
                 endpoint: None,
                 direct,
                 dns: None,
-                created_at: now_unix(),
+                created_at,
+                expires_at: created_at.saturating_add(ttl_secs),
                 shutdown: Some(shutdown),
                 finished: Some(finished),
             },
@@ -498,6 +520,39 @@ impl Manager {
             .collect()
     }
 
+    async fn reap_expired(&self) {
+        let expired = {
+            let mut state = self.lock();
+            let now = now_unix();
+            let ids: Vec<String> = state
+                .tunnels
+                .iter()
+                .filter(|(_, record)| {
+                    record.state != TunnelState::Stopping && record.expires_at <= now
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut expired = Vec::new();
+            for id in ids {
+                if let Some(record) = state.tunnels.get_mut(&id) {
+                    record.state = TunnelState::Stopping;
+                    if let (Some(shutdown), Some(finished)) =
+                        (record.shutdown.take(), record.finished.take())
+                    {
+                        expired.push((id, shutdown, finished));
+                    }
+                }
+            }
+            expired
+        };
+
+        for (id, shutdown, finished) in expired {
+            tracing::info!(tunnel = %id, "tunnel TTL expired");
+            let _ = shutdown.send(());
+            let _ = timeout(STOP_TIMEOUT, finished).await;
+        }
+    }
+
     async fn shutdown_all(&self) {
         let pairs = {
             let mut state = self.lock();
@@ -520,6 +575,16 @@ impl Manager {
             let _ = timeout(STOP_TIMEOUT, finished).await;
         }
     }
+}
+
+fn ttl_seconds(value: Option<u64>) -> Result<i64, ApiError> {
+    let value = value.unwrap_or(3_600);
+    if !(1..=86_400).contains(&value) {
+        return Err(ApiError::bad_request(
+            "ttl_sec must be between 1 and 86400 seconds",
+        ));
+    }
+    i64::try_from(value).map_err(|_| ApiError::bad_request("ttl_sec is too large"))
 }
 
 fn choose_slot(
@@ -609,6 +674,14 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_ttl() {
+        assert_eq!(ttl_seconds(None).unwrap(), 3_600);
+        assert_eq!(ttl_seconds(Some(10)).unwrap(), 10);
+        assert!(ttl_seconds(Some(0)).is_err());
+        assert!(ttl_seconds(Some(86_401)).is_err());
+    }
 
     #[test]
     fn chooses_the_first_free_slot() {
