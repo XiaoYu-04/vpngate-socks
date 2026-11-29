@@ -291,6 +291,7 @@
         </select>
       </div>
       <button id="node-refresh" class="primary" type="submit">刷新列表</button>
+      <button id="node-measure-all" class="primary" type="button">一键测延迟</button>
     </form>
     <div class="table-wrap">
       <table>
@@ -402,6 +403,8 @@ const ALERT_CODES = {
 };
 const SEVERITY_LABELS = { info: "信息", warning: "警告", critical: "严重" };
 let refreshing = false;
+let nodeRows = [];
+let measuringAll = false;
 
 function formatCount(value) {
   const number = Number(value);
@@ -536,6 +539,7 @@ async function measureNode(id, cell, button) {
   cell.textContent = "测量中…";
   cell.className = "mono muted";
   cell.title = "";
+  let ok = false;
   try {
     const response = await authorizedFetch(`/v1/nodes/${encodeURIComponent(id)}/latency`);
     if (!response.ok) throw new Error(await apiError(response, "检测延迟"));
@@ -544,6 +548,7 @@ async function measureNode(id, cell, button) {
     cell.textContent = `${Number(result.latency_ms).toFixed(1)} ms`;
     cell.className = "mono";
     cell.title = "本地 ICMP RTT";
+    ok = true;
   } catch (error) {
     cell.textContent = "失败";
     cell.className = "mono error-text";
@@ -551,11 +556,53 @@ async function measureNode(id, cell, button) {
   } finally {
     button.disabled = false;
   }
+  return ok;
+}
+
+async function measureAllNodes() {
+  if (measuringAll || nodeRows.length === 0) {
+    if (!measuringAll) $("node-status").textContent = "没有可检测节点";
+    return;
+  }
+  const allButton = $("node-measure-all");
+  const refreshButton = $("node-refresh");
+  const status = $("node-status");
+  measuringAll = true;
+  allButton.disabled = true;
+  refreshButton.disabled = true;
+  status.className = "node-status";
+  status.textContent = "准备检测…";
+  try {
+    const probe = await authorizedFetch("/v1/nodes?limit=1");
+    if (!probe.ok) throw new Error(await apiError(probe, "检测延迟"));
+    status.textContent = "检测中…";
+    let next = 0;
+    let success = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (next < nodeRows.length) {
+        const row = nodeRows[next];
+        next += 1;
+        if (await measureNode(row.id, row.cell, row.button)) success += 1;
+        else failed += 1;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, nodeRows.length) }, worker));
+    status.textContent = `已检测 ${nodeRows.length} 个：成功 ${success}，失败 ${failed}`;
+  } catch (error) {
+    status.className = "node-status error";
+    status.textContent = error.message;
+  } finally {
+    measuringAll = false;
+    allButton.disabled = false;
+    refreshButton.disabled = false;
+  }
 }
 
 function renderNodes(nodes) {
   const body = $("nodes-body");
   body.replaceChildren();
+  nodeRows = [];
   if (!Array.isArray(nodes) || nodes.length === 0) {
     const row = document.createElement("tr");
     const empty = cell("没有匹配节点，可调整筛选条件或先抓取节点。", "empty");
@@ -578,12 +625,19 @@ function renderNodes(nodes) {
     row.appendChild(latency);
     row.appendChild(cell(formatCount(meta.speed), "mono", "Speed 原始值"));
     row.appendChild(cell(formatCount(meta.num_vpn_sessions), "mono"));
-    row.appendChild(nodeAction(meta.id, latency));
+    const actions = nodeAction(meta.id, latency);
+    row.appendChild(actions);
+    nodeRows.push({
+      id: meta.id,
+      cell: latency,
+      button: actions.querySelector("button.measure")
+    });
     body.appendChild(row);
   }
 }
 
 async function loadNodes() {
+  if (measuringAll) return;
   const button = $("node-refresh");
   const status = $("node-status");
   button.disabled = true;
@@ -890,6 +944,7 @@ $("node-filter").addEventListener("submit", (event) => {
   event.preventDefault();
   loadNodes();
 });
+$("node-measure-all").addEventListener("click", measureAllNodes);
 $("refresh").addEventListener("click", refresh);
 $("token").addEventListener("click", () => {
   const entered = window.prompt("API Bearer 令牌（留空清除）", apiToken);
