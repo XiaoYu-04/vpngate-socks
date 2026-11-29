@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -68,14 +68,10 @@ pub async fn up(
     println!("logs: {}", tunnel.dir.display());
     println!("press Ctrl-C to stop");
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let signal_task = tokio::spawn(async move {
-        if shutdown::wait().await.is_ok() {
-            let _ = shutdown_tx.send(());
-        }
-    });
-    let result = tunnel.run(shutdown_rx).await;
-    signal_task.abort();
+    let result = tokio::select! {
+        result = tunnel.run() => result,
+        _ = shutdown::wait() => Ok(()),
+    };
     tunnel.cleanup(result.is_err()).await;
     if result.is_ok() {
         println!("tunnel down: slot {}", tunnel.config.slot);
@@ -225,15 +221,10 @@ impl Tunnel {
         Ok(())
     }
 
-    pub(crate) async fn run(&mut self, shutdown: oneshot::Receiver<()>) -> Result<()> {
-        tokio::select! {
-            _ = shutdown => Ok(()),
-            event = self.exit_rx.recv() => {
-                match event {
-                    Some(event) => bail!("{} exited: {:?}", event.name, event.status),
-                    None => bail!("process monitor channel closed"),
-                }
-            }
+    pub(crate) async fn run(&mut self) -> Result<()> {
+        match self.exit_rx.recv().await {
+            Some(event) => bail!("{} exited: {:?}", event.name, event.status),
+            None => bail!("process monitor channel closed"),
         }
     }
 

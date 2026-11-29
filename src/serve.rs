@@ -14,20 +14,28 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
+use tokio::time::{sleep, timeout};
 
 use crate::db::Db;
 use crate::model::{Node, NodeFilter, NodeRow, SortBy};
 use crate::netns::{self, NetnsConfig};
-use crate::openvpn;
+use crate::openvpn::{self, NormalizedConfig};
 use crate::shutdown;
 use crate::tunnel::Tunnel;
 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(25);
+const HEALTH_INITIAL_DELAY: Duration = Duration::from_secs(3);
+const HEALTH_INTERVAL: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const HEALTH_FAILURE_THRESHOLD: u32 = 2;
+const MAX_REPLACEMENTS: u32 = 3;
+const BLACKLIST_TTL_SECS: i64 = 600;
 
-type StopChannels = (Option<oneshot::Sender<()>>, Option<oneshot::Receiver<()>>);
+type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>);
 
 pub async fn run(db_path: &Path, listen: SocketAddr, max_tunnels: usize) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
@@ -147,12 +155,15 @@ async fn create_tunnel(
     }
 
     let active = state.manager.active_node_ids();
+    let blacklist = state.manager.blacklist_snapshot();
     let db_path = state.manager.db_path.clone();
     let request_for_db = request.clone();
-    let node = tokio::task::spawn_blocking(move || load_node(&db_path, &request_for_db, &active))
-        .await
-        .map_err(ApiError::join)?
-        .map_err(ApiError::bad_request)?;
+    let node = tokio::task::spawn_blocking(move || {
+        load_node(&db_path, &request_for_db, &active, &blacklist)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::bad_request)?;
 
     let node_ip: Ipv4Addr = node
         .meta
@@ -167,55 +178,27 @@ async fn create_tunnel(
         openvpn::normalize(&node.config_b64, node_ip, port).map_err(ApiError::bad_request)?;
     let ttl_secs = ttl_seconds(request.ttl_sec)?;
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = watch::channel(false);
     let (finished_tx, finished_rx) = oneshot::channel();
-    let reserved = state.manager.reserve(
-        &node,
-        node_ip,
-        request.slot,
-        ttl_secs,
-        shutdown_tx,
-        finished_rx,
-    )?;
+    let reserved =
+        state
+            .manager
+            .reserve(&node, node_ip, request.slot, ttl_secs, stop_tx, finished_rx)?;
 
-    let config = match NetnsConfig::detect(reserved.slot, node_ip, reserved.relay_port) {
-        Ok(config) => config,
-        Err(error) => {
-            state.manager.finish(&reserved.id);
-            return Err(ApiError::internal(error));
-        }
-    };
     let (ready_tx, ready_rx) = oneshot::channel();
     let manager = state.manager.clone();
     let task_id = reserved.id.clone();
-
-    tokio::spawn(async move {
-        match Tunnel::start(config, &normalized).await {
-            Ok(mut tunnel) => {
-                let endpoint = tunnel.endpoint();
-                let dns = tunnel.dns();
-                match manager.mark_running(&task_id, endpoint, dns) {
-                    Ok(()) => {
-                        let _ = ready_tx.send(Ok(endpoint));
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                    }
-                }
-                let result = tunnel.run(shutdown_rx).await;
-                let keep_logs = result.is_err();
-                if let Err(error) = &result {
-                    tracing::warn!(tunnel = %task_id, %error, "tunnel stopped");
-                }
-                tunnel.cleanup(keep_logs).await;
-            }
-            Err(error) => {
-                let _ = ready_tx.send(Err(ApiError::internal(error)));
-            }
-        }
-        manager.finish(&task_id);
-        let _ = finished_tx.send(());
-    });
+    tokio::spawn(supervise(
+        manager,
+        task_id,
+        reserved.slot,
+        reserved.relay_port,
+        node,
+        normalized,
+        stop_rx,
+        ready_tx,
+        finished_tx,
+    ));
 
     match timeout(START_TIMEOUT, ready_rx).await {
         Ok(Ok(Ok(_endpoint))) => {
@@ -244,7 +227,7 @@ async fn delete_tunnel(
 ) -> Result<StatusCode, ApiError> {
     let (shutdown, finished) = state.manager.begin_stop(&id)?;
     if let Some(sender) = shutdown {
-        let _ = sender.send(());
+        let _ = sender.send(true);
     }
     let finished =
         finished.ok_or_else(|| ApiError::internal("tunnel has no completion channel"))?;
@@ -258,12 +241,16 @@ fn load_node(
     db_path: &Path,
     request: &CreateTunnelRequest,
     active: &HashSet<String>,
+    blacklist: &HashSet<String>,
 ) -> Result<Node> {
     let db = Db::open(db_path)?;
 
     let node_id = if let Some(node_id) = &request.node_id {
         if active.contains(node_id) {
             bail!("node {node_id} already has an active tunnel");
+        }
+        if blacklist.contains(node_id) {
+            bail!("node {node_id} is temporarily blacklisted after a health failure");
         }
         node_id.clone()
     } else if let Some(country) = &request.country {
@@ -277,7 +264,7 @@ fn load_node(
         db.list(&filter)?
             .into_iter()
             .map(|row| row.meta.id)
-            .find(|id| !active.contains(id))
+            .find(|id| !active.contains(id) && !blacklist.contains(id))
             .ok_or_else(|| anyhow!("no available node for country {country}"))?
     } else {
         bail!("node_id or country is required");
@@ -295,6 +282,7 @@ struct Manager {
 
 struct ManagerState {
     tunnels: HashMap<String, TunnelRecord>,
+    blacklist: HashMap<String, i64>,
 }
 
 struct TunnelRecord {
@@ -310,7 +298,10 @@ struct TunnelRecord {
     dns: Option<Ipv4Addr>,
     created_at: i64,
     expires_at: i64,
-    shutdown: Option<oneshot::Sender<()>>,
+    health_failures: u32,
+    last_probe_at: Option<i64>,
+    last_error: Option<String>,
+    shutdown: Option<watch::Sender<bool>>,
     finished: Option<oneshot::Receiver<()>>,
 }
 
@@ -345,6 +336,9 @@ struct TunnelDto {
     dns: Option<String>,
     created_at: i64,
     expires_at: i64,
+    health_failures: u32,
+    last_probe_at: Option<i64>,
+    last_error: Option<String>,
 }
 
 impl From<&TunnelRecord> for TunnelDto {
@@ -362,6 +356,9 @@ impl From<&TunnelRecord> for TunnelDto {
             dns: record.dns.map(|dns| dns.to_string()),
             created_at: record.created_at,
             expires_at: record.expires_at,
+            health_failures: record.health_failures,
+            last_probe_at: record.last_probe_at,
+            last_error: record.last_error.clone(),
         }
     }
 }
@@ -379,6 +376,7 @@ impl Manager {
             max_tunnels,
             state: Mutex::new(ManagerState {
                 tunnels: HashMap::new(),
+                blacklist: HashMap::new(),
             }),
         }
     }
@@ -395,7 +393,7 @@ impl Manager {
         node_ip: Ipv4Addr,
         requested_slot: Option<u8>,
         ttl_secs: i64,
-        shutdown: oneshot::Sender<()>,
+        shutdown: watch::Sender<bool>,
         finished: oneshot::Receiver<()>,
     ) -> Result<Reserved, ApiError> {
         let mut state = self.lock();
@@ -440,6 +438,9 @@ impl Manager {
                 dns: None,
                 created_at,
                 expires_at: created_at.saturating_add(ttl_secs),
+                health_failures: 0,
+                last_probe_at: None,
+                last_error: None,
                 shutdown: Some(shutdown),
                 finished: Some(finished),
             },
@@ -460,11 +461,111 @@ impl Manager {
             .ok_or_else(|| ApiError::internal(format!("tunnel {id} record disappeared")))?;
         record.endpoint = Some(endpoint);
         record.dns = Some(dns);
+        record.health_failures = 0;
+        record.last_probe_at = None;
+        record.last_error = None;
         if record.state == TunnelState::Stopping {
             return Err(ApiError::conflict("tunnel was cancelled"));
         }
         record.state = TunnelState::Running;
         Ok(())
+    }
+
+    fn mark_replacing(&self, id: &str, node: &Node) -> Result<(), ApiError> {
+        let mut state = self.lock();
+        let record = state
+            .tunnels
+            .get_mut(id)
+            .ok_or_else(|| ApiError::internal(format!("tunnel {id} record disappeared")))?;
+        if record.state == TunnelState::Stopping {
+            return Err(ApiError::conflict("tunnel was cancelled"));
+        }
+        record.node_id = node.meta.id.clone();
+        record.node_ip = node.meta.ip.clone();
+        record.country = node.meta.country_short.clone();
+        record.state = TunnelState::Starting;
+        record.health_failures = 0;
+        record.last_probe_at = None;
+        record.last_error = None;
+        Ok(())
+    }
+
+    fn note_probe(&self, id: &str, ok: bool, error: Option<String>) {
+        let mut state = self.lock();
+        if let Some(record) = state.tunnels.get_mut(id) {
+            record.health_failures = if ok {
+                0
+            } else {
+                record.health_failures.saturating_add(1)
+            };
+            record.last_probe_at = Some(now_unix());
+            record.last_error = error;
+        }
+    }
+
+    fn blacklist(&self, node_id: &str, ttl_secs: i64) {
+        let mut state = self.lock();
+        state
+            .blacklist
+            .insert(node_id.to_owned(), now_unix().saturating_add(ttl_secs));
+    }
+
+    fn blacklist_snapshot(&self) -> HashSet<String> {
+        let now = now_unix();
+        let mut state = self.lock();
+        state.blacklist.retain(|_, expires| *expires > now);
+        state.blacklist.keys().cloned().collect()
+    }
+
+    async fn replacement(
+        &self,
+        current: &str,
+        country: &str,
+        proto: &str,
+    ) -> Result<(Node, NormalizedConfig)> {
+        let active = self.active_node_ids();
+        let blacklist = self.blacklist_snapshot();
+        let db_path = self.db_path.clone();
+        let current = current.to_owned();
+        let country = country.to_owned();
+        let proto = proto.to_owned();
+
+        let node = tokio::task::spawn_blocking(move || {
+            let db = Db::open(&db_path)?;
+            let filter = NodeFilter {
+                country: Some(country),
+                proto: Some(proto),
+                sort: SortBy::Score,
+                limit: Some(100),
+                ..NodeFilter::default()
+            };
+            for row in db.list(&filter)? {
+                if row.meta.id == current
+                    || active.contains(&row.meta.id)
+                    || blacklist.contains(&row.meta.id)
+                {
+                    continue;
+                }
+                if let Some(node) = db.get_node(&row.meta.id)? {
+                    return Ok(node);
+                }
+            }
+            bail!("no replacement node available")
+        })
+        .await??;
+
+        let node_ip: Ipv4Addr = node
+            .meta
+            .ip
+            .parse()
+            .with_context(|| format!("node {} is not IPv4", node.meta.id))?;
+        let port = node
+            .config
+            .remote_port
+            .context("replacement node has no remote port")?;
+        let normalized = openvpn::normalize(&node.config_b64, node_ip, port)
+            .context("normalize replacement OpenVPN config")?;
+        Ok((node, normalized))
     }
 
     fn begin_stop(&self, id: &str) -> Result<StopChannels, ApiError> {
@@ -488,7 +589,7 @@ impl Manager {
             if record.state != TunnelState::Stopping {
                 record.state = TunnelState::Stopping;
                 if let Some(sender) = record.shutdown.take() {
-                    let _ = sender.send(());
+                    let _ = sender.send(true);
                 }
             }
         }
@@ -548,7 +649,7 @@ impl Manager {
 
         for (id, shutdown, finished) in expired {
             tracing::info!(tunnel = %id, "tunnel TTL expired");
-            let _ = shutdown.send(());
+            let _ = shutdown.send(true);
             let _ = timeout(STOP_TIMEOUT, finished).await;
         }
     }
@@ -571,8 +672,268 @@ impl Manager {
         };
 
         for (shutdown, finished) in pairs {
-            let _ = shutdown.send(());
+            let _ = shutdown.send(true);
             let _ = timeout(STOP_TIMEOUT, finished).await;
+        }
+    }
+}
+
+enum RunOutcome {
+    Exited(Result<()>),
+    Stopped,
+    Unhealthy,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise(
+    manager: Arc<Manager>,
+    id: String,
+    slot: u8,
+    relay_port: u16,
+    mut node: Node,
+    mut normalized: NormalizedConfig,
+    stop_rx: watch::Receiver<bool>,
+    ready_tx: oneshot::Sender<Result<SocketAddr, ApiError>>,
+    finished_tx: oneshot::Sender<()>,
+) {
+    let mut ready_tx = Some(ready_tx);
+    let mut replacements = 0u32;
+    let mut initial = true;
+
+    loop {
+        if *stop_rx.borrow() {
+            if let Some(sender) = ready_tx.take() {
+                let _ = sender.send(Err(ApiError::conflict("tunnel was cancelled")));
+            }
+            break;
+        }
+
+        let node_ip = match node.meta.ip.parse::<Ipv4Addr>() {
+            Ok(ip) => ip,
+            Err(error) => {
+                if let Some(sender) = ready_tx.take() {
+                    let _ = sender.send(Err(ApiError::bad_request(error)));
+                }
+                break;
+            }
+        };
+        let config = match NetnsConfig::detect(slot, node_ip, relay_port) {
+            Ok(config) => config,
+            Err(error) => {
+                if let Some(sender) = ready_tx.take() {
+                    let _ = sender.send(Err(ApiError::internal(error)));
+                }
+                break;
+            }
+        };
+
+        match Tunnel::start(config, &normalized).await {
+            Ok(mut tunnel) => {
+                if *stop_rx.borrow() {
+                    if let Some(sender) = ready_tx.take() {
+                        let _ = sender.send(Err(ApiError::conflict("tunnel was cancelled")));
+                    }
+                    tunnel.cleanup(true).await;
+                    break;
+                }
+
+                let endpoint = tunnel.endpoint();
+                let dns = tunnel.dns();
+                if let Err(error) = manager.mark_running(&id, endpoint, dns) {
+                    if let Some(sender) = ready_tx.take() {
+                        let _ = sender.send(Err(error));
+                    }
+                    tunnel.cleanup(true).await;
+                    break;
+                }
+                if let Some(sender) = ready_tx.take() {
+                    let _ = sender.send(Ok(endpoint));
+                }
+                initial = false;
+
+                let (health_tx, health_rx) = oneshot::channel();
+                let health = tokio::spawn(health_loop(
+                    manager.clone(),
+                    id.clone(),
+                    endpoint,
+                    stop_rx.clone(),
+                    health_tx,
+                ));
+                let outcome = tokio::select! {
+                    result = tunnel.run() => RunOutcome::Exited(result),
+                    _ = wait_stop(stop_rx.clone()) => RunOutcome::Stopped,
+                    _ = health_rx => RunOutcome::Unhealthy,
+                };
+                health.abort();
+
+                let should_replace = matches!(outcome, RunOutcome::Unhealthy)
+                    || matches!(outcome, RunOutcome::Exited(Err(_)));
+                let keep_logs = should_replace;
+                if let RunOutcome::Exited(Err(error)) = &outcome {
+                    tracing::warn!(tunnel = %id, %error, "tunnel exited");
+                }
+                tunnel.cleanup(keep_logs).await;
+
+                if !should_replace {
+                    break;
+                }
+                manager.blacklist(&node.meta.id, BLACKLIST_TTL_SECS);
+                replacements += 1;
+                if replacements > MAX_REPLACEMENTS {
+                    tracing::warn!(tunnel = %id, "replacement limit reached");
+                    break;
+                }
+                match replacement_for(&manager, &id, &node).await {
+                    Some((new_node, new_normalized)) => {
+                        node = new_node;
+                        normalized = new_normalized;
+                    }
+                    None => break,
+                }
+            }
+            Err(error) => {
+                if initial {
+                    if let Some(sender) = ready_tx.take() {
+                        let _ = sender.send(Err(ApiError::internal(error)));
+                    }
+                    break;
+                }
+                manager.blacklist(&node.meta.id, BLACKLIST_TTL_SECS);
+                replacements += 1;
+                if replacements > MAX_REPLACEMENTS {
+                    break;
+                }
+                match replacement_for(&manager, &id, &node).await {
+                    Some((new_node, new_normalized)) => {
+                        node = new_node;
+                        normalized = new_normalized;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    manager.finish(&id);
+    let _ = finished_tx.send(());
+}
+
+async fn replacement_for(
+    manager: &Manager,
+    id: &str,
+    node: &Node,
+) -> Option<(Node, NormalizedConfig)> {
+    let proto = node.config.proto.as_deref().unwrap_or("tcp");
+    match manager
+        .replacement(&node.meta.id, &node.meta.country_short, proto)
+        .await
+    {
+        Ok((new_node, new_normalized)) => {
+            if let Err(error) = manager.mark_replacing(id, &new_node) {
+                tracing::warn!(tunnel = %id, %error, "tunnel disappeared before replacement");
+                return None;
+            }
+            tracing::info!(
+                tunnel = %id,
+                old = %node.meta.id,
+                new = %new_node.meta.id,
+                "replacing unhealthy tunnel"
+            );
+            Some((new_node, new_normalized))
+        }
+        Err(error) => {
+            tracing::warn!(tunnel = %id, %error, "no replacement node available");
+            None
+        }
+    }
+}
+
+async fn health_loop(
+    manager: Arc<Manager>,
+    id: String,
+    endpoint: SocketAddr,
+    stop_rx: watch::Receiver<bool>,
+    fail_tx: oneshot::Sender<()>,
+) {
+    sleep(HEALTH_INITIAL_DELAY).await;
+    let mut failures = 0u32;
+
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+
+        let result = timeout(PROBE_TIMEOUT, probe(endpoint)).await;
+        let (ok, error) = match result {
+            Ok(Ok(())) => (true, None),
+            Ok(Err(error)) => (false, Some(error.to_string())),
+            Err(_) => (false, Some("probe timed out".to_owned())),
+        };
+        manager.note_probe(&id, ok, error);
+
+        if ok {
+            failures = 0;
+        } else {
+            failures += 1;
+            if failures >= HEALTH_FAILURE_THRESHOLD {
+                let _ = fail_tx.send(());
+                return;
+            }
+        }
+
+        tokio::select! {
+            _ = sleep(HEALTH_INTERVAL) => {}
+            _ = wait_stop(stop_rx.clone()) => return,
+        }
+    }
+}
+
+async fn probe(endpoint: SocketAddr) -> Result<()> {
+    let mut stream = TcpStream::connect(endpoint).await?;
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await?;
+    if method != [5, 0] {
+        bail!("SOCKS5 method was rejected");
+    }
+
+    let domain = b"api.ipify.org";
+    let mut request = Vec::with_capacity(7 + domain.len());
+    request.extend_from_slice(&[5, 1, 0, 3, domain.len() as u8]);
+    request.extend_from_slice(domain);
+    request.extend_from_slice(&443u16.to_be_bytes());
+    stream.write_all(&request).await?;
+
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    if header[0] != 5 {
+        bail!("unexpected SOCKS5 version {}", header[0]);
+    }
+    if header[1] != 0 {
+        bail!("SOCKS5 CONNECT failed with code {}", header[1]);
+    }
+    let address_len = match header[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            length[0] as usize
+        }
+        other => bail!("unexpected SOCKS5 address type {other}"),
+    };
+    let mut rest = vec![0u8; address_len + 2];
+    stream.read_exact(&mut rest).await?;
+    Ok(())
+}
+
+async fn wait_stop(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -658,6 +1019,14 @@ impl ApiError {
     }
 }
 
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({"error": self.message}))).into_response()
@@ -674,6 +1043,15 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blacklist_expires() {
+        let manager = Manager::new(PathBuf::from("unused.db"), 8);
+        manager.blacklist("node", 60);
+        assert!(manager.blacklist_snapshot().contains("node"));
+        manager.blacklist("node", -1);
+        assert!(!manager.blacklist_snapshot().contains("node"));
+    }
 
     #[test]
     fn validates_ttl() {

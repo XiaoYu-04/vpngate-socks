@@ -75,10 +75,11 @@ CLI: nodes list / nodes stats
 
 - `serve` 是 axum HTTP 控制面，默认 bind `127.0.0.1:8080`。
 - 已实现：`GET /healthz`、`GET /v1/nodes`、`GET/POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`。
-- 已实现：内存 manager、slot/relay 池（最多 8）、按 `node_id` 或 `country` 选节点、启动/停止 oneshot、SIGTERM 全局清理。
+- 已实现：内存 manager、slot/relay 池（最多 8）、按 `node_id` 或 `country` 选节点、watch/oneshot 启停、SIGTERM 全局清理。
 - 已实现：`ttl_sec`（默认 3600，1..86400）和后台 reaper；到期后停止隧道并清理。
-- 已验收：API 按 `node_id` 创建真实隧道、SOCKS5 出口、DELETE 清理、TTL 到期回收、服务 SIGTERM 后无 netns/iptables 残留；`country` 选节点路径在节点 auth failure 时清理正确。
-- 待做：LRU、健康探测/黑名单/重启、启动对账、Prometheus、日志 ring buffer、systemd unit、8 并发压测。
+- 已实现：每 10 秒通过 relay 做 SOCKS5 探测（域名 `api.ipify.org:443`）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
+- 已验收：API 按 `node_id` 创建真实隧道、SOCKS5 出口、DELETE 清理、TTL 到期回收、健康失败自动换节点、旧节点黑名单、服务 SIGTERM 后无 netns/iptables 残留。
+- 待做：LRU、启动对账、Prometheus、日志 ring buffer、systemd unit、8 并发压测。
 
 ## 拓扑（M1/M2 已实现）
 
@@ -171,7 +172,9 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - slot/relay 池：`10.200.<slot>.0/30`、`127.0.0.1:(20000+slot)`；同一节点不允许重复活跃。
 - `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`；创建需要 root。
 - SIGTERM 停止 HTTP server，然后停止所有隧道并清理。
-- 待做：LRU、健康探测/黑名单/重启、启动对账、metrics、systemd。
+- 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:443`；连续 2 次失败或 openvpn 退出 → 黑名单 10 分钟 → 同 slot/relay 重建，最多 3 次。
+- API DTO 暴露 `health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
+- 待做：LRU、启动对账、metrics、systemd。
 
 已实现 API：
 
@@ -219,7 +222,7 @@ Failed/Degraded → 重启 ≤2 次（指数退避）→ 仍失败则黑名单 +
 任意状态 → Stopping → 清理
 ```
 
-- M1/M2 的状态只有 Starting → Connected → Running → Stopping；上面的 Degraded/探测/重启是 M2 后续。
+- M1/M2 的状态只有 Starting → Connected → Running → Stopping；M2 健康失败会自动重建并换节点，`Degraded` 作为独立状态尚未暴露。
 - 就绪信号：management socket 的 `>STATE:...,CONNECTED,SUCCESS`。
 - M1/M2 写 `openvpn.log`/`agent.log`；日志 ring buffer 和 `GET /v1/tunnels/{id}/logs` 待做。
 - 握手超时 30 秒；健康探测（M2）超时 5 秒。
@@ -260,7 +263,7 @@ pin 版本并做 smoke test。多数节点是 TCP（采样中 90+/97），TCP-ov
 
 ## 节点选择与健康（M2：部分实现）
 
-M2 已实现按 `country`/`proto` 从缓存选节点；自动健康探测、评分和黑名单待做。M1 由用户手动选节点。
+M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、连续失败自动换节点和 10 分钟黑名单；EWMA/更复杂评分待做。M1 由用户手动选节点。
 
 - 缓存 API 的 `Score`、`Ping`、`Speed`、`NumVpnSessions`、`Uptime`。
 - 过滤：国家、协议、端口 443、最低 Speed、最高 Ping、失败黑名单。
@@ -277,7 +280,8 @@ M2 已实现按 `country`/`proto` 从缓存选节点；自动健康探测、评�
 |---|---|
 | openvpn 退出 | tun 消失，ns 内无默认路由；连接失败，不回落到物理网卡 |
 | tun 被 down | 默认路由失效；已有连接断开，新连接失败 |
-| agent 崩溃 | tunnel 进程收到退出事件并清理；M2 负责重启/换节点 |
+| agent 崩溃 | tunnel 进程收到退出事件；M2 黑名单当前节点并换节点重建 |
+| 健康探测连续失败 | M2 黑名单当前节点，同 slot/relay 换节点重建（最多 3 次） |
 | 控制面崩溃 | M1/M2 可能残留 netns/规则，需手工清理；启动对账待做 |
 | serve SIGTERM | 停止所有隧道，删除 iptables/veth/netns/运行目录（已验收） |
 | Ctrl-C / SIGTERM | 停止 relay/agent/openvpn，删除 iptables/veth/netns/运行目录 |
@@ -291,7 +295,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点；自动健康探测、评�
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
-- M2 暂无 LRU、健康探测、启动对账、metrics、systemd；进程崩溃后需手工清理。
+- M2 暂无 LRU、启动对账、metrics、systemd；进程崩溃后需手工清理。
 - M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
 - 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。

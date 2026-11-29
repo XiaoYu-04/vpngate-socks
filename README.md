@@ -4,7 +4,7 @@
 
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
-- **M2**：`serve` 已支持 `/healthz`、`/v1/nodes`、`/v1/tunnels` create/list/delete、slot/relay 池（最多 8）、TTL 自动回收；LRU、健康检查、systemd 待做。
+- **M2**：`serve` 已支持 `/healthz`、`/v1/nodes`、`/v1/tunnels` create/list/delete、slot/relay 池（最多 8）、TTL 自动回收、健康探测和自动换节点；LRU、systemd 待做。
 
 ## 状态
 
@@ -12,10 +12,10 @@
 |---|---|---|
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
-| M2 | 控制面、8 隧道池、健康检查、systemd | 进行中：serve + CRUD/池/TTL |
+| M2 | 控制面、8 隧道池、健康检查、systemd | 进行中：serve + CRUD/池/TTL/健康换节点 |
 | M3 | UDP ASSOCIATE、RFC1929、PAC、指标 | 未开始 |
 
-M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete 和 TTL 回收。LRU、健康探测和 systemd 仍在 M2 后续。
+M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete、TTL 回收、健康探测和自动换节点。LRU 和 systemd 仍在 M2 后续。
 
 设计决策：外置 `openvpn` 二进制、每隧道一个 netns、v1 只做 TCP CONNECT、无认证、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
@@ -137,7 +137,9 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 | `POST /v1/tunnels` | 创建隧道 |
 | `DELETE /v1/tunnels/{id}` | 停止并清理隧道 |
 
-`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`。TTL 到期的隧道由后台 reaper 停止并清理。
+`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`health_failures`/`last_probe_at`/`last_error`。TTL 到期的隧道由后台 reaper 停止并清理。
+
+健康探测每 10 秒通过该隧道的 SOCKS5 端点连接 `api.ipify.org:443`。连续 2 次失败或 openvpn 退出时：把当前节点加入 10 分钟黑名单，在同一 slot/relay 端口上重建，最多尝试 3 个替代节点；换节点期间 API `state` 为 `starting`，成功后恢复 `running`，客户端端口不变。
 
 ### `tunnel up <NODE_ID>`
 
@@ -196,7 +198,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 38 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/错误码、relay、netns 地址规划、slot/TTL 校验、DNS 解析、schema 版本保护。
+当前 39 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/错误码、relay、netns 地址规划、slot/TTL/黑名单校验、DNS 解析、schema 版本保护。
 
 ## 文档
 
