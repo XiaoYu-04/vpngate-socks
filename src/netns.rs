@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
@@ -111,6 +112,129 @@ pub fn used_slots() -> Result<HashSet<u8>> {
         .filter_map(|slot| slot.parse::<u8>().ok())
         .filter(|slot| (1..=254).contains(slot))
         .collect())
+}
+
+pub fn reconcile_stale() -> Result<usize> {
+    let mut slots = HashSet::new();
+
+    if let Ok(output) = run("ip", &["netns", "list"]) {
+        for line in output.lines() {
+            if let Some(slot) = line.split_whitespace().next().and_then(parse_slot_name) {
+                slots.insert(slot);
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/run/vpngate-socks/t") {
+        for entry in entries.flatten() {
+            if let Some(slot) = parse_slot_name(&entry.file_name().to_string_lossy()) {
+                slots.insert(slot);
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            if let Some(slot) = slot_from_cmdline(&cmdline) {
+                slots.insert(slot);
+                let _ = pid;
+            }
+        }
+    }
+
+    for slot in &slots {
+        kill_slot_processes(*slot);
+    }
+
+    let wan = default_interface().ok();
+    for slot in &slots {
+        if let Some(wan) = &wan {
+            if let Ok(config) = NetnsConfig::new(
+                *slot,
+                Ipv4Addr::UNSPECIFIED,
+                20_000 + u16::from(*slot),
+                wan.clone(),
+            ) {
+                config.cleanup();
+            }
+        } else {
+            run_ignore("ip", &["link", "del", &format!("vg{slot}")]);
+            run_ignore("ip", &["netns", "del", &format!("vg{slot}")]);
+        }
+        let _ = std::fs::remove_dir_all(format!("/run/vpngate-socks/t/{slot}"));
+    }
+
+    Ok(slots.len())
+}
+
+fn kill_slot_processes(slot: u8) {
+    let mut pids = HashSet::new();
+    if let Ok(output) = run("ip", &["netns", "pids", &format!("vg{slot}")]) {
+        for line in output.lines() {
+            if let Ok(pid) = line.trim().parse::<u32>() {
+                pids.insert(pid);
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+            if slot_from_cmdline(&cmdline) == Some(slot) {
+                pids.insert(pid);
+            }
+        }
+    }
+
+    for pid in &pids {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for pid in &pids {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn parse_slot_name(name: &str) -> Option<u8> {
+    name.strip_prefix("vg")
+        .and_then(|slot| slot.parse::<u8>().ok())
+        .filter(|slot| (1..=254).contains(slot))
+}
+
+fn slot_from_cmdline(cmdline: &str) -> Option<u8> {
+    let marker = "/run/vpngate-socks/t/";
+    let rest = &cmdline[cmdline.find(marker)? + marker.len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    digits
+        .parse::<u8>()
+        .ok()
+        .filter(|slot| (1..=254).contains(slot))
 }
 
 pub fn check_relay_port(port: u16) -> Result<()> {
@@ -420,6 +544,19 @@ mod tests {
         assert!(NetnsConfig::new(0, "203.0.113.9".parse().unwrap(), 20007, "eth0").is_err());
         assert!(NetnsConfig::new(255, "203.0.113.9".parse().unwrap(), 20007, "eth0").is_err());
         assert!(NetnsConfig::new(1, "203.0.113.9".parse().unwrap(), 0, "eth0").is_err());
+    }
+
+    #[test]
+    fn parses_slot_names_and_cmdlines() {
+        assert_eq!(parse_slot_name("vg12"), Some(12));
+        assert_eq!(parse_slot_name("vg0"), None);
+        assert_eq!(parse_slot_name("vg255"), None);
+        assert_eq!(parse_slot_name("other"), None);
+        assert_eq!(
+            slot_from_cmdline("openvpn --config /run/vpngate-socks/t/7/client.ovpn"),
+            Some(7)
+        );
+        assert_eq!(slot_from_cmdline("vpngate-socks serve"), None);
     }
 
     #[test]

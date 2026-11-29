@@ -65,14 +65,14 @@ M1 未做（移入 M2）：
 - [x] `ttl_sec`（默认 3600）和后台 reaper；到期停止并清理
 - [x] 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:443`；连续 2 次失败或 openvpn 退出后换节点
 - [x] 失败节点黑名单 10 分钟；同 slot/relay 端口重建，最多 3 次替代
-- [x] 真实 API 验收：按 node_id 创建、SOCKS5 出口、DELETE、TTL 到期回收、健康失败自动换节点、全局 SIGTERM 清理
-- [x] 39 个测试；`cargo fmt --check`、严格 clippy
+- [x] LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay 接入更新 activity
+- [x] 启动对账：扫描 `vg*`/运行目录/`/proc`，TERM/KILL 残留进程并清理规则
+- [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理
+- [x] 41 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
-- [ ] LRU；第 9 个隧道当前按上限拒绝（TTL 已实现）
 - [ ] 更复杂的节点评分/EWMA、出口 IP 校验告警
-- [ ] 启动对账/孤儿清理
 - [ ] systemd unit + caps + NAT 参考 chain；`LimitNOFILE`
 - [ ] Prometheus 指标 + 每隧道日志 ring buffer
 - [ ] 8 个隧道并发压测
@@ -85,7 +85,9 @@ M2 当前验收：
 3. 已验收：控制面默认只 bind `127.0.0.1`。
 4. 已验收：TTL 到期回收（10 秒 TTL，API 列表清空，netns/iptables 清理）。
 5. 已验收：删除 ns 默认路由后健康探测失败，自动换节点且 relay 端口不变；旧节点黑名单。
-6. 待验收：8 隧道并发、LRU、systemd 重启对账。
+6. 已验收：`--max-tunnels=1` 创建第二个隧道触发 LRU，新隧道复用 slot/port。
+7. 已验收：SIGKILL 服务后重启，启动对账清理残留 netns/openvpn/agent/iptables。
+8. 待验收：8 隧道并发、systemd 重启对账。
 
 ## M3：增强
 

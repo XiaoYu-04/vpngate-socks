@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::time::{sleep, timeout};
 
 use crate::db::Db;
@@ -40,6 +41,12 @@ type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>)
 pub async fn run(db_path: &Path, listen: SocketAddr, max_tunnels: usize) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
+    }
+
+    match netns::reconcile_stale() {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "reconciled stale tunnels"),
+        Err(error) => tracing::warn!(%error, "startup reconciliation failed"),
     }
 
     let manager = Arc::new(Manager::new(db_path.to_path_buf(), max_tunnels));
@@ -75,12 +82,16 @@ fn router(manager: Arc<Manager>) -> Router {
         .route("/v1/nodes", get(nodes))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
-        .with_state(AppState { manager })
+        .with_state(AppState {
+            manager,
+            create_lock: Arc::new(AsyncMutex::new(())),
+        })
 }
 
 #[derive(Clone)]
 struct AppState {
     manager: Arc<Manager>,
+    create_lock: Arc<AsyncMutex<()>>,
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -154,6 +165,9 @@ async fn create_tunnel(
         return Err(ApiError::bad_request("node_id or country is required"));
     }
 
+    let _create_guard = state.create_lock.lock().await;
+    state.manager.ensure_capacity().await?;
+
     let active = state.manager.active_node_ids();
     let blacklist = state.manager.blacklist_snapshot();
     let db_path = state.manager.db_path.clone();
@@ -177,13 +191,19 @@ async fn create_tunnel(
     let normalized =
         openvpn::normalize(&node.config_b64, node_ip, port).map_err(ApiError::bad_request)?;
     let ttl_secs = ttl_seconds(request.ttl_sec)?;
+    let activity = Arc::new(AtomicI64::new(now_unix()));
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let (finished_tx, finished_rx) = oneshot::channel();
-    let reserved =
-        state
-            .manager
-            .reserve(&node, node_ip, request.slot, ttl_secs, stop_tx, finished_rx)?;
+    let reserved = state.manager.reserve(
+        &node,
+        node_ip,
+        request.slot,
+        ttl_secs,
+        activity.clone(),
+        stop_tx,
+        finished_rx,
+    )?;
 
     let (ready_tx, ready_rx) = oneshot::channel();
     let manager = state.manager.clone();
@@ -195,6 +215,7 @@ async fn create_tunnel(
         reserved.relay_port,
         node,
         normalized,
+        activity,
         stop_rx,
         ready_tx,
         finished_tx,
@@ -298,6 +319,7 @@ struct TunnelRecord {
     dns: Option<Ipv4Addr>,
     created_at: i64,
     expires_at: i64,
+    activity: Arc<AtomicI64>,
     health_failures: u32,
     last_probe_at: Option<i64>,
     last_error: Option<String>,
@@ -336,6 +358,7 @@ struct TunnelDto {
     dns: Option<String>,
     created_at: i64,
     expires_at: i64,
+    last_used_at: i64,
     health_failures: u32,
     last_probe_at: Option<i64>,
     last_error: Option<String>,
@@ -356,6 +379,10 @@ impl From<&TunnelRecord> for TunnelDto {
             dns: record.dns.map(|dns| dns.to_string()),
             created_at: record.created_at,
             expires_at: record.expires_at,
+            last_used_at: record
+                .activity
+                .load(Ordering::Relaxed)
+                .max(record.created_at),
             health_failures: record.health_failures,
             last_probe_at: record.last_probe_at,
             last_error: record.last_error.clone(),
@@ -387,12 +414,60 @@ impl Manager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    async fn ensure_capacity(&self) -> Result<(), ApiError> {
+        let eviction = {
+            let mut state = self.lock();
+            if state.tunnels.len() < self.max_tunnels {
+                return Ok(());
+            }
+            let entries: Vec<(String, i64)> = state
+                .tunnels
+                .iter()
+                .filter(|(_, record)| record.state == TunnelState::Running)
+                .map(|(id, record)| {
+                    (
+                        id.clone(),
+                        record
+                            .activity
+                            .load(Ordering::Relaxed)
+                            .max(record.created_at),
+                    )
+                })
+                .collect();
+            let id = choose_lru(&entries).ok_or_else(|| {
+                ApiError::conflict("maximum tunnels reached and no running tunnel can be evicted")
+            })?;
+            let record = state
+                .tunnels
+                .get_mut(&id)
+                .ok_or_else(|| ApiError::internal("LRU tunnel record disappeared"))?;
+            record.state = TunnelState::Stopping;
+            (id, record.shutdown.take(), record.finished.take())
+        };
+
+        let (id, shutdown, finished) = eviction;
+        if let Some(sender) = shutdown {
+            let _ = sender.send(true);
+        }
+        let finished =
+            finished.ok_or_else(|| ApiError::internal("LRU tunnel has no completion channel"))?;
+        match timeout(STOP_TIMEOUT, finished).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(ApiError::internal(error)),
+            Err(_) => return Err(ApiError::timeout("LRU eviction timed out")),
+        }
+        tracing::info!(tunnel = %id, "evicted LRU tunnel");
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reserve(
         &self,
         node: &Node,
         node_ip: Ipv4Addr,
         requested_slot: Option<u8>,
         ttl_secs: i64,
+        activity: Arc<AtomicI64>,
         shutdown: watch::Sender<bool>,
         finished: oneshot::Receiver<()>,
     ) -> Result<Reserved, ApiError> {
@@ -438,6 +513,7 @@ impl Manager {
                 dns: None,
                 created_at,
                 expires_at: created_at.saturating_add(ttl_secs),
+                activity,
                 health_failures: 0,
                 last_probe_at: None,
                 last_error: None,
@@ -692,6 +768,7 @@ async fn supervise(
     relay_port: u16,
     mut node: Node,
     mut normalized: NormalizedConfig,
+    activity: Arc<AtomicI64>,
     stop_rx: watch::Receiver<bool>,
     ready_tx: oneshot::Sender<Result<SocketAddr, ApiError>>,
     finished_tx: oneshot::Sender<()>,
@@ -727,7 +804,7 @@ async fn supervise(
             }
         };
 
-        match Tunnel::start(config, &normalized).await {
+        match Tunnel::start(config, &normalized, activity.clone()).await {
             Ok(mut tunnel) => {
                 if *stop_rx.borrow() {
                     if let Some(sender) = ready_tx.take() {
@@ -738,6 +815,7 @@ async fn supervise(
                 }
 
                 let endpoint = tunnel.endpoint();
+                let direct = tunnel.direct();
                 let dns = tunnel.dns();
                 if let Err(error) = manager.mark_running(&id, endpoint, dns) {
                     if let Some(sender) = ready_tx.take() {
@@ -755,7 +833,7 @@ async fn supervise(
                 let health = tokio::spawn(health_loop(
                     manager.clone(),
                     id.clone(),
-                    endpoint,
+                    direct,
                     stop_rx.clone(),
                     health_tx,
                 ));
@@ -851,7 +929,7 @@ async fn replacement_for(
 async fn health_loop(
     manager: Arc<Manager>,
     id: String,
-    endpoint: SocketAddr,
+    probe_addr: SocketAddr,
     stop_rx: watch::Receiver<bool>,
     fail_tx: oneshot::Sender<()>,
 ) {
@@ -863,7 +941,7 @@ async fn health_loop(
             return;
         }
 
-        let result = timeout(PROBE_TIMEOUT, probe(endpoint)).await;
+        let result = timeout(PROBE_TIMEOUT, probe(probe_addr)).await;
         let (ok, error) = match result {
             Ok(Ok(())) => (true, None),
             Ok(Err(error)) => (false, Some(error.to_string())),
@@ -946,6 +1024,13 @@ fn ttl_seconds(value: Option<u64>) -> Result<i64, ApiError> {
         ));
     }
     i64::try_from(value).map_err(|_| ApiError::bad_request("ttl_sec is too large"))
+}
+
+fn choose_lru(entries: &[(String, i64)]) -> Option<String> {
+    entries
+        .iter()
+        .min_by_key(|(_, last_used)| *last_used)
+        .map(|(id, _)| id.clone())
 }
 
 fn choose_slot(
@@ -1043,6 +1128,16 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooses_the_least_recently_used_tunnel() {
+        let entries = vec![
+            ("t1".to_owned(), 100),
+            ("t2".to_owned(), 50),
+            ("t3".to_owned(), 200),
+        ];
+        assert_eq!(choose_lru(&entries).as_deref(), Some("t2"));
+    }
 
     #[test]
     fn blacklist_expires() {

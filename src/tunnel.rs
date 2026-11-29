@@ -5,7 +5,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -55,8 +57,9 @@ pub async fn up(
     let relay_port = relay_port.unwrap_or_else(|| 20_000 + u16::from(slot));
     netns::check_relay_port(relay_port)?;
     let config = NetnsConfig::detect(slot, node_ip, relay_port)?;
+    let activity = Arc::new(AtomicI64::new(now_unix()));
 
-    let mut tunnel = Tunnel::start(config, &normalized).await?;
+    let mut tunnel = Tunnel::start(config, &normalized, activity).await?;
     println!("tunnel up: slot {}", tunnel.config.slot);
     println!(
         "node: {} ({}) proto {}",
@@ -81,6 +84,7 @@ pub async fn up(
 
 pub(crate) struct Tunnel {
     config: NetnsConfig,
+    activity: Arc<AtomicI64>,
     dir: PathBuf,
     openvpn_log: PathBuf,
     agent_log: PathBuf,
@@ -95,11 +99,16 @@ pub(crate) struct Tunnel {
 }
 
 impl Tunnel {
-    pub(crate) async fn start(config: NetnsConfig, normalized: &NormalizedConfig) -> Result<Self> {
+    pub(crate) async fn start(
+        config: NetnsConfig,
+        normalized: &NormalizedConfig,
+        activity: Arc<AtomicI64>,
+    ) -> Result<Self> {
         let dir = PathBuf::from(format!("/run/vpngate-socks/t/{}", config.slot));
         let (exit_tx, exit_rx) = mpsc::channel(4);
         let mut tunnel = Self {
             config,
+            activity,
             dir: dir.clone(),
             openvpn_log: dir.join("openvpn.log"),
             agent_log: dir.join("agent.log"),
@@ -209,7 +218,12 @@ impl Tunnel {
 
         wait_for_agent(&stats_path, &mut self.exit_rx, &self.agent_log).await?;
 
-        let relay = Relay::bind(self.config.relay_addr(), self.config.ns_addr()).await?;
+        let relay = Relay::bind(
+            self.config.relay_addr(),
+            self.config.ns_addr(),
+            self.activity.clone(),
+        )
+        .await?;
         let relay_addr = relay.local_addr()?;
         let handle = tokio::spawn(async move {
             if let Err(error) = relay.run().await {
@@ -312,6 +326,8 @@ fn kill_group(pgid: u32, signal: &str) {
     let _ = std::process::Command::new("kill")
         .arg(format!("-{signal}"))
         .arg(format!("-{pgid}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
@@ -426,6 +442,13 @@ fn extract_dns(log: &str) -> Option<Ipv4Addr> {
         }
     }
     None
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 fn log_tail(path: &Path) -> String {

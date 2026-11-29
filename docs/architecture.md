@@ -77,9 +77,11 @@ CLI: nodes list / nodes stats
 - 已实现：`GET /healthz`、`GET /v1/nodes`、`GET/POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`。
 - 已实现：内存 manager、slot/relay 池（最多 8）、按 `node_id` 或 `country` 选节点、watch/oneshot 启停、SIGTERM 全局清理。
 - 已实现：`ttl_sec`（默认 3600，1..86400）和后台 reaper；到期后停止隧道并清理。
-- 已实现：每 10 秒通过 relay 做 SOCKS5 探测（域名 `api.ipify.org:443`）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
-- 已验收：API 按 `node_id` 创建真实隧道、SOCKS5 出口、DELETE 清理、TTL 到期回收、健康失败自动换节点、旧节点黑名单、服务 SIGTERM 后无 netns/iptables 残留。
-- 待做：LRU、启动对账、Prometheus、日志 ring buffer、systemd unit、8 并发压测。
+- 已实现：每 10 秒通过 ns 内 agent 直连做 SOCKS5 探测（域名 `api.ipify.org:443`）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
+- 已实现：达到 `max_tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity，健康探测走直连不参与 LRU。
+- 已实现：启动对账扫描 `vg*` netns、运行目录和 `/proc` cmdline，TERM/KILL 残留进程并删除规则/链接/目录。
+- 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理。
+- 待做：Prometheus、日志 ring buffer、systemd unit、8 并发压测。
 
 ## 拓扑（M1/M2 已实现）
 
@@ -173,8 +175,10 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`；创建需要 root。
 - SIGTERM 停止 HTTP server，然后停止所有隧道并清理。
 - 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:443`；连续 2 次失败或 openvpn 退出 → 黑名单 10 分钟 → 同 slot/relay 重建，最多 3 次。
-- API DTO 暴露 `health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
-- 待做：LRU、启动对账、metrics、systemd。
+- API DTO 暴露 `last_used_at`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
+- LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay 接入更新 activity。
+- 启动对账：扫描 netns/运行目录/`/proc`，清理上次崩溃残留。
+- 待做：metrics、systemd。
 
 已实现 API：
 
@@ -228,7 +232,7 @@ Failed/Degraded → 重启 ≤2 次（指数退避）→ 仍失败则黑名单 +
 - 握手超时 30 秒；健康探测（M2）超时 5 秒。
 - 清理顺序：relay → agent → openvpn 进程组（TERM/KILL）→ 删除 iptables 规则 → 删除 veth/netns → 删除运行目录。
 - netns 里还有进程时，`ip netns del` 不会杀进程；必须先杀 pgid。
-- M1 前台进程崩溃可能留下 netns/规则，需要手工清理；M2 启动对账按 cmdline/starttime 清理。
+- M1 前台进程崩溃可能留下 netns/规则，需要手工清理；M2 `serve` 启动时按 netns/运行目录/`/proc` cmdline 对账清理。
 
 ## DNS
 
@@ -282,7 +286,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 | tun 被 down | 默认路由失效；已有连接断开，新连接失败 |
 | agent 崩溃 | tunnel 进程收到退出事件；M2 黑名单当前节点并换节点重建 |
 | 健康探测连续失败 | M2 黑名单当前节点，同 slot/relay 换节点重建（最多 3 次） |
-| 控制面崩溃 | M1/M2 可能残留 netns/规则，需手工清理；启动对账待做 |
+| 控制面崩溃 | M2 `serve` 重启时启动对账清理 `vg*`/运行目录/残留进程；M1 需手工清理 |
 | serve SIGTERM | 停止所有隧道，删除 iptables/veth/netns/运行目录（已验收） |
 | Ctrl-C / SIGTERM | 停止 relay/agent/openvpn，删除 iptables/veth/netns/运行目录 |
 | API 返回空/格式变 | 解析为空 → 拒绝替换；旧缓存保留 |
@@ -295,7 +299,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
-- M2 暂无 LRU、启动对账、metrics、systemd；进程崩溃后需手工清理。
+- M2 暂无 metrics、systemd；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
 - M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
 - 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。

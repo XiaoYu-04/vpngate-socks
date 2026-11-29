@@ -1,7 +1,9 @@
 //! Local TCP relay from a loopback port to the in-namespace SOCKS5 agent.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use tokio::io::copy_bidirectional;
@@ -13,14 +15,23 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Relay {
     listener: TcpListener,
     upstream: SocketAddr,
+    activity: Arc<AtomicI64>,
 }
 
 impl Relay {
-    pub async fn bind(listen: SocketAddr, upstream: SocketAddr) -> Result<Self> {
+    pub async fn bind(
+        listen: SocketAddr,
+        upstream: SocketAddr,
+        activity: Arc<AtomicI64>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(listen)
             .await
             .with_context(|| format!("bind relay on {listen}"))?;
-        Ok(Self { listener, upstream })
+        Ok(Self {
+            listener,
+            upstream,
+            activity,
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -34,6 +45,7 @@ impl Relay {
                 .accept()
                 .await
                 .context("accept relay client")?;
+            self.activity.store(now_unix(), Ordering::Relaxed);
             let upstream = self.upstream;
 
             tokio::spawn(async move {
@@ -53,6 +65,13 @@ impl Relay {
             });
         }
     }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -78,7 +97,8 @@ mod tests {
     #[tokio::test]
     async fn relays_bytes() {
         let echo = spawn_echo().await;
-        let relay = Relay::bind("127.0.0.1:0".parse().unwrap(), echo)
+        let activity = Arc::new(AtomicI64::new(0));
+        let relay = Relay::bind("127.0.0.1:0".parse().unwrap(), echo, activity.clone())
             .await
             .unwrap();
         let address = relay.local_addr().unwrap();
@@ -91,5 +111,6 @@ mod tests {
         let mut echoed = [0u8; 5];
         client.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"relay");
+        assert!(activity.load(Ordering::Relaxed) > 0);
     }
 }
