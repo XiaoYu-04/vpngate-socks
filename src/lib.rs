@@ -1,8 +1,8 @@
-//! vpngate-socks — VPN Gate node catalog (M0).
+//! vpngate-socks — VPN Gate node catalog and local SOCKS5 tunnel.
 //!
 //! M0 fetches the VPN Gate API, parses node metadata and embedded OpenVPN
-//! configurations, and caches them in SQLite. Tunnel orchestration and SOCKS5
-//! serving are documented but implemented in later milestones.
+//! configurations, and caches them in SQLite. M1 adds a foreground single
+//! tunnel: netns + openvpn + a SOCKS5 agent behind a loopback relay.
 
 pub mod api;
 pub mod cli;

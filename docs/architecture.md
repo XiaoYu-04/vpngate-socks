@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0 已实现的部分，以及 M1 之后的目标设计。M1 之前的内容标注为“设计”；不要把设计当成已实现功能。
+本文描述 M0/M1 已实现的部分，以及 M2/M3 的目标设计。M1 是前台单隧道；M2/M3 内容标注为设计。
 
 ## 目标与非目标
 
@@ -24,15 +24,15 @@ v1 非目标：
 
 | 决策 | 选择 | 理由 |
 |---|---|---|
-| 隧道实现 | 系统 `openvpn` 2.6 子进程 | VPN Gate 只提供 OpenVPN/L2TP/SSTP；Rust 无成熟 OpenVPN 客户端 |
+| 隧道实现 | 系统 `openvpn` 2.6+ 子进程（实测 2.7.0） | VPN Gate 只提供 OpenVPN/L2TP/SSTP；Rust 无成熟 OpenVPN 客户端 |
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
 | 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay | 兼容只认 `localhost:port` 的工具；直连地址保留 |
-| 控制面 | `vpngate-socks serve`，axum + SQLite | 单二进制；REST/CLI |
+| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum | M1 先跑通单隧道；M2 加池/API |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
-| 进程事件 | OpenVPN management unix socket | `CONNECTED`/字节数是权威信号，不抓日志 |
-| 部署 | Linux + systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
-| 规模 | 8 个并发隧道，不预热 | 先验证稳定性；按需创建，TTL/LRU 回收 |
+| 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数 M2 采集 |
+| 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
+| 规模 | M1 前台单隧道；M2 8 个并发，不预热 | 先验证稳定性；M2 按需创建，TTL/LRU 回收 |
 | 协议 | v1 只做 TCP CONNECT，无认证 | 先打通数据面；UDP/认证后置 |
 
 ## M0：节点目录
@@ -64,14 +64,21 @@ CLI: nodes list / nodes stats
 - `node_configs` 保存原始 base64，M1 直接读取，不需要重新抓取。
 - `nodes.id = ip:remote_port`；同一 `ip:port` 在本次抓取中后写覆盖先写。
 
-## 目标拓扑（M1 起）
+## M1：单隧道（已实现）
+
+- `tunnel up <node-id>` 前台创建 netns/veth，启动 openvpn 和 agent，退出时清理。
+- 模块：`openvpn`（配置白名单）、`netns`（netns/veth/NAT）、`tunnel`（生命周期）、`socks5`（agent）、`relay`。
+- 已真实验收：入口 `219.100.37.9`，SOCKS5 出口 `219.100.37.233`；pushed DNS `10.233.254.254`；tun down 后请求失败；SIGTERM 清理 netns/veth/iptables/运行目录。
+- M1 只支持一个前台进程；`down/list`、启动对账、8 隧道池、HTTP API 属于 M2。
+
+## 拓扑（M1 已实现）
 
 ```mermaid
 flowchart LR
   C["客户端"]
   subgraph HOST["宿主 Linux"]
     R["vpngate-socks relay<br/>127.0.0.1:2000N"]
-    API["vpngate-socks serve<br/>axum + SQLite"]
+    CTL["tunnel up<br/>netns / openvpn / relay"]
     subgraph NS["netns vgN"]
       A["vpngate-socks agent<br/>10.200.N.2:1080"]
       T["tun0"]
@@ -79,7 +86,7 @@ flowchart LR
       V["veth eth0<br/>10.200.N.2/30"]
     end
     VH["veth vgN<br/>10.200.N.1/30"]
-    NAT["MASQUERADE<br/>10.200.0.0/16"]
+    NAT["MASQUERADE<br/>10.200.N.0/30"]
     W["物理网卡"]
   end
   N["VPN Gate 节点"]
@@ -91,16 +98,16 @@ flowchart LR
   V --- VH
   VH --> NAT --> W
   O ==>|"加密隧道"| N
-  API -.->|"netns / 进程 / 路由"| A
+  CTL -.->|"netns / 进程 / 路由"| A
 ```
 
-M1 先实现单隧道（可以没有 relay/HTTP API）；M2 补齐池、relay、健康检查和 systemd。
+M1 已实现图中的 relay、agent、netns 和 openvpn；`serve`/HTTP API/8 隧道池是 M2。
 
 ## 地址与端口规划
 
 | 项 | 值 |
 |---|---|
-| slot | `1..254`，最多 8 个活跃 |
+| slot | `1..254`；M1 每次一个，M2 最多 8 个 |
 | 宿主 veth | `10.200.<slot>.1/30` |
 | ns veth | `10.200.<slot>.2/30` |
 | agent 监听 | `10.200.<slot>.2:1080` |
@@ -166,30 +173,30 @@ GET    /v1/nodes?country=JP&proto=tcp&limit=20
 GET    /healthz
 ```
 
-### `vpngate-socks agent`（M1）
+### `vpngate-socks agent`（M1，已实现）
 
 - 在 ns 内运行，监听 `10.200.N.2:1080`。
-- 手写 SOCKS5：greeting / optional auth / CONNECT / reply，`copy_bidirectional`。
+- 手写 SOCKS5：greeting / CONNECT / reply，`copy_bidirectional`；无认证。
 - 支持 ATYP=domain（socks5h）、IPv4、IPv6；v1 只支持 CONNECT。
-- 域名用 hickory-resolver，显式 nameserver，查询从 ns 走 tun。
+- 域名用 hickory-resolver，显式 nameserver，查询从 ns 走 tun；优先 IPv4。
 - 通过 `/run/vpngate-socks/t/N/agent.sock` 上报活跃连接数和最后错误。
-- 只接受来自 `10.200.N.1` 的连接（可选加固）。
+- 当前不校验来源；来源白名单/认证属于 M3。
 
-### relay（M2）
+### relay（M1，已实现）
 
 - `127.0.0.1:2000N` → `10.200.N.2:1080` 的纯 TCP 字节转发。
 - 不解析 SOCKS5，避免两份协议逻辑。
-- 统计活跃连接，供 LRU 使用；agent 的 stats socket 仍是权威来源。
+- agent stats socket 提供活跃连接数；LRU 在 M2 使用。
 
-### openvpn（M1）
+### openvpn（M1，已实现）
 
 - 每隧道一个进程，在 ns 内运行。
 - 读取归一化后的配置；固定 `tun0`。
 - `--route-nopull`：不接收 pushed 路由，默认路由由控制面添加。
-- `--management /run/vpngate-socks/t/N/mgmt.sock unix`：读取状态和字节数。
+- `--management /run/vpngate-socks/t/N/mgmt.sock unix`：读取 `CONNECTED` 状态；字节数采集留给 M2。
 - `--script-security 1`：只允许 OpenVPN 内建脚本，不执行配置里的用户脚本。
 
-## 生命周期
+## 生命周期（M1 前台 + M2 目标）
 
 ```text
 Requested → NsReady → VpnStarting → Connected → AgentReady → Healthy
@@ -200,16 +207,17 @@ Failed/Degraded → 重启 ≤2 次（指数退避）→ 仍失败则黑名单 +
 任意状态 → Stopping → 清理
 ```
 
+- M1 只有 Starting → Connected → Running → Stopping；上面的 Degraded/探测/重启是 M2 目标。
 - 就绪信号：management socket 的 `>STATE:...,CONNECTED,SUCCESS`。
-- 日志只做 ring buffer，用于 PUSH DNS、排障和 `GET /v1/tunnels/{id}/logs`。
-- 握手超时 30 秒；探测超时 5 秒。
-- 清理顺序：SIGTERM 进程组 → 等 5 秒 → SIGKILL → `ip netns del` → 删除 NAT/forward 规则。
+- M1 写 `openvpn.log`/`agent.log`；M2 再加 ring buffer 和 `GET /v1/tunnels/{id}/logs`。
+- 握手超时 30 秒；健康探测（M2）超时 5 秒。
+- 清理顺序：relay → agent → openvpn 进程组（TERM/KILL）→ 删除 iptables 规则 → 删除 veth/netns → 删除运行目录。
 - netns 里还有进程时，`ip netns del` 不会杀进程；必须先杀 pgid。
-- 控制面崩溃后，启动对账清理残留；SQLite 不保存“运行中”作为事实。
+- M1 前台进程崩溃可能留下 netns/规则，需要手工清理；M2 启动对账按 cmdline/starttime 清理。
 
 ## DNS
 
-- 从 openvpn stderr 的 `PUSH_REPLY` 解析 `dhcp-option DNS`（M1 需实测各节点行为）。
+- 从 openvpn 日志的 `PUSH_REPLY` 解析 `dhcp-option DNS`；M1 实测节点返回 `10.233.254.254`。
 - agent 用 hickory-resolver，显式指定该 DNS；查询 socket 在 ns 内，走 `tun0`。
 - 拿不到 pushed DNS 时 fallback `1.1.1.1`，仍走 tun。
 - 不使用 `getaddrinfo`：宿主 `/etc/resolv.conf` 常见 `127.0.0.53`（systemd-resolved），在 ns 内不可达；即使可达也是宿主解析。
@@ -217,7 +225,7 @@ Failed/Degraded → 重启 ≤2 次（指数退避）→ 仍失败则黑名单 +
 
 ## 节点配置安全
 
-VPN Gate API 返回的 `.ovpn` 视为不可信输入。M1 必须：
+VPN Gate API 返回的 `.ovpn` 视为不可信输入。M1 已实现：
 
 1. base64 解码后按行解析，**不直接** `openvpn --config` 原始内容。
 2. 重写 `remote` 为 API 节点 IP，`dev tun0`，限制 `proto tcp|udp`。
@@ -234,11 +242,13 @@ VPN Gate API 返回的 `.ovpn` 视为不可信输入。M1 必须：
 
 采样观察（数量会变）：当前 API 配置的 `cipher` 为 `AES-128-CBC`，已带
 `data-ciphers AES-128-CBC`，没有 `comp-lzo`/`tls-auth`/脚本/plugin，CA 为
-ISRG Root X1。按这个 profile，OpenVPN 2.6 应可直接连接；仍要 pin 版本并做
-smoke test。多数节点是 TCP（采样中 91/97），TCP-over-TCP 在丢包下性能会塌，
-批量流量优先 UDP 节点。
+ISRG Root X1。按这个 profile，OpenVPN 2.6+ 可直接连接（实测 2.7.0）；仍要
+pin 版本并做 smoke test。多数节点是 TCP（采样中 90+/97），TCP-over-TCP 在
+丢包下性能会塌，批量流量优先 UDP 节点。
 
-## 节点选择与健康
+## 节点选择与健康（M2 设计）
+
+M1 由用户在 `nodes list` 中手动选节点；下面的自动评分和探测是 M2。
 
 - 缓存 API 的 `Score`、`Ping`、`Speed`、`NumVpnSessions`、`Uptime`。
 - 过滤：国家、协议、端口 443、最低 Speed、最高 Ping、失败黑名单。
@@ -255,8 +265,9 @@ smoke test。多数节点是 TCP（采样中 91/97），TCP-over-TCP 在丢包�
 |---|---|
 | openvpn 退出 | tun 消失，ns 内无默认路由；连接失败，不回落到物理网卡 |
 | tun 被 down | 默认路由失效；已有连接断开，新连接失败 |
-| agent 崩溃 | relay 连接断开；控制面重启 agent 或标记隧道失败 |
-| 控制面崩溃 | 子进程可能残留；启动对账按 cmdline/starttime 清理 |
+| agent 崩溃 | tunnel 进程收到退出事件并清理；M2 负责重启/换节点 |
+| 控制面崩溃 | M1 可能残留 netns/规则，需手工清理；M2 启动对账按 cmdline/starttime 清理 |
+| Ctrl-C / SIGTERM | 停止 relay/agent/openvpn，删除 iptables/veth/netns/运行目录 |
 | API 返回空/格式变 | 解析为空 → 拒绝替换；旧缓存保留 |
 | DNS 查询失败 | SOCKS5 返回错误；不回退宿主 resolver |
 | NAT 规则丢失 | 外层 OpenVPN 连接失败或数据不通；fail closed |
@@ -264,8 +275,9 @@ smoke test。多数节点是 TCP（采样中 91/97），TCP-over-TCP 在丢包�
 
 ## 限制
 
-- 8 个并发隧道，slot 1..254。
+- M1：一个前台隧道；M2：8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
+- M1 无 `tunnel down/list`、无启动对账；前台进程崩溃后需手工清理。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
 - 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。

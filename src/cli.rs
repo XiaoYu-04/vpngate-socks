@@ -7,7 +7,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::model::SortBy;
 
 #[derive(Debug, Parser)]
-#[command(name = "vpngate-socks", version, about = "VPN Gate node catalog (M0)")]
+#[command(
+    name = "vpngate-socks",
+    version,
+    about = "VPN Gate node catalog and local SOCKS5 tunnel"
+)]
 pub struct Cli {
     /// SQLite database path
     #[arg(

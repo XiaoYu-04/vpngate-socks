@@ -1,60 +1,65 @@
 # vpngate-socks
 
-把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。当前处于 **M0：节点目录**。
+把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。**M1：单隧道前台模式已跑通**。
 
-M0 已完成：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、写入 SQLite、提供过滤/排序/统计 CLI。M0 **不创建隧道、不监听 SOCKS5、不需要 root**。隧道和 SOCKS5 从 M1 开始。
+- **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
+- **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
+- **M2**：`serve` 控制面、8 隧道池、健康检查、systemd（未开始）。
 
 ## 状态
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
-| M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 未开始 |
-| M2 | 控制面、8 隧道池、relay、健康检查、systemd | 未开始 |
+| M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
+| M2 | 控制面、8 隧道池、健康检查、systemd | 未开始 |
 | M3 | UDP ASSOCIATE、RFC1929、PAC、指标 | 未开始 |
 
-设计决策：外置 `openvpn` 二进制、每隧道一个 netns、v1 只做 TCP CONNECT、无认证、不预热、8 个并发隧道、systemd 部署。理由见 [docs/architecture.md](docs/architecture.md)。
+M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；`tunnel down/list` 和池化调度属于 M2。
+
+设计决策：外置 `openvpn` 二进制、每隧道一个 netns、v1 只做 TCP CONNECT、无认证、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
-依赖：Rust 1.85+；抓取需要网络。Debian/Ubuntu 构建依赖：
+构建依赖（Debian/Ubuntu）：
 
 ```bash
 sudo apt-get install -y build-essential pkg-config libssl-dev
 ```
 
+M1 运行依赖：Linux、root 或 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`、`openvpn`（实测 2.7.0，2.6+ 预期可用）、`iptables`、`/dev/net/tun`。
+
 ```bash
 cargo build --release
 
-# 抓取并原子替换缓存
+# M0：节点目录（不需要 root）
 ./target/release/vpngate-socks nodes fetch
+./target/release/vpngate-socks nodes list --country JP --proto tcp --limit 5
+./target/release/vpngate-socks nodes show 219.100.37.9:443
 
-# 过滤 + 排序
-./target/release/vpngate-socks nodes list --country JP --proto tcp --limit 10
-./target/release/vpngate-socks nodes list --proto udp --sort ping --limit 5
+# M1：单隧道（需要 root；前台运行）
+sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db nodes fetch
+sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db tunnel up 219.100.37.9:443
 
-# 统计
-./target/release/vpngate-socks nodes stats
+# 另一个终端
+curl --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
 ```
 
-示例输出（节点数和顺序会随时间变化）：
+典型输出：
 
 ```text
-fetched 97 nodes in 2927 ms
-cached to vpngate.db
+tunnel up: slot 1
+node: 219.100.37.9:443 (JP) proto tcp
+socks5: 127.0.0.1:20001
+direct: 10.200.1.2:1080
+dns: 10.233.254.254 (pushed)
+logs: /run/vpngate-socks/t/1
+press Ctrl-C to stop
 ```
 
-```text
-ID                    CC PROTO   PING        SPEED      SCORE   SESS  HOST
-219.100.37.9:443      JP tcp        8    240887128    2848258     84  public-vpn-45
-219.100.37.64:443     JP tcp       22    274396112    2766597     99  public-vpn-131
-```
+实测这个节点入口是 `219.100.37.9`，出口是 `219.100.37.233`；出口 IP 不一定等于入口 IP（节点侧可能有 NAT/转发）。
 
-默认数据库是当前目录的 `vpngate.db`。用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖：
-
-```bash
-VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db ./target/release/vpngate-socks nodes list --country KR
-```
+默认数据库是当前目录的 `vpngate.db`，用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖。M1 以 root 运行 `tunnel up`，建议用 root 可读写的数据库路径；M2 改为专用 service user + capabilities。
 
 ## CLI
 
@@ -66,18 +71,16 @@ VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db ./target/release/vpngate-sock
 | `-h, --help` | 帮助 |
 | `-V, --version` | 版本 |
 
-### `vpngate-socks nodes fetch`
+### `nodes fetch`
 
-抓取 API，解析全部节点，在一个事务里替换缓存。
+抓取 API，解析全部节点，在一个事务里替换缓存。失败保留旧缓存；解析到 0 个节点拒绝替换。
 
 | 选项 | 说明 |
 |---|---|
 | `--source URL` | 默认 `https://www.vpngate.net/api/iphone/` |
 | `--timeout SECS` | HTTP 超时，默认 30 秒 |
 
-失败时保留旧缓存；解析到 0 个节点会拒绝替换。
-
-### `vpngate-socks nodes list`
+### `nodes list`
 
 | 选项 | 说明 |
 |---|---|
@@ -88,9 +91,39 @@ VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db ./target/release/vpngate-sock
 | `--sort score\|ping\|speed` | 默认 `score` 降序 |
 | `--limit N` | 默认 20；`0` 表示全部 |
 
-### `vpngate-socks nodes stats`
+### `nodes show <NODE_ID>`
+
+显示节点元数据和白名单归一化后的 `.ovpn`（不执行配置）。用于在 `tunnel up` 前确认配置可用。
+
+### `nodes stats`
 
 显示总数、最近一次抓取、按国家/协议分布。
+
+### `tunnel up <NODE_ID>`
+
+前台创建单个隧道。需要 root；Ctrl-C 或 SIGTERM 触发清理。
+
+| 选项 | 说明 |
+|---|---|
+| `--slot N` | netns/slot 编号 1..254；默认取第一个空闲 slot |
+| `--relay-port PORT` | 本地 relay 端口；默认 `20000 + slot` |
+
+输出两个 SOCKS5 端点：
+
+- `127.0.0.1:2000N`：进程内薄 relay，兼容只认 `localhost:port` 的工具；
+- `10.200.N.2:1080`：ns 内 agent 直连，绕过 relay。
+
+M1 不支持 `tunnel down` / `tunnel list`；停止前台进程即可。
+
+## M1 行为
+
+- 每隧道一个 netns `vgN` + veth；宿主侧 `10.200.N.1/30`，ns 侧 `10.200.N.2/30`。
+- ns 内只有到节点 IP 的 `/32` 路由；openvpn `CONNECTED` 后添加 `default dev tun0`。tun down/退出时没有默认路由，流量 fail closed。
+- 宿主自动加 per-slot NAT/FORWARD/INPUT/OUTPUT 规则，退出时删除；脚本使用 `iptables -w` 等锁。
+- openvpn 读取归一化配置：`remote` 重写为节点 IP、`dev tun0`、`route-nopull`、`script-security 1`；拒绝 plugin/脚本/management 等指令。
+- agent 在 ns 内解析域名，使用 openvpn `PUSH_REPLY` 的 `dhcp-option DNS`（取不到则 fallback `1.1.1.1`）；不使用宿主 `getaddrinfo`。
+- 日志：`/run/vpngate-socks/t/<slot>/openvpn.log`、`agent.log`；失败时保留，干净退出时删除。
+- 停止顺序：relay → agent → openvpn 进程组（TERM/KILL）→ 删除 iptables 规则 → 删除 netns/veth → 删除运行目录。
 
 ## 数据模型
 
@@ -99,20 +132,18 @@ SQLite schema 版本为 `PRAGMA user_version = 1`，包含：
 | 表 | 内容 |
 |---|---|
 | `nodes` | 节点元数据 + 从 OpenVPN 配置提取的 `proto/remote_host/remote_port/cipher` |
-| `node_configs` | 每个节点的原始 base64 OpenVPN 配置，供 M1 使用 |
+| `node_configs` | 每个节点的原始 base64 OpenVPN 配置，供 `tunnel up` 使用 |
 | `fetch_runs` | 每次抓取的时间、来源、节点数、耗时 |
 
-抓取流程是单事务：`DELETE FROM nodes` → 插入节点和配置 → 记录 `fetch_runs` → commit。任一插入失败会回滚，旧目录不会被半成品覆盖。
+抓取流程是单事务：`DELETE FROM nodes` → 插入节点和配置 → 记录 `fetch_runs` → commit。任一插入失败会回滚。
 
 ## API 解析说明
-
-VPN Gate API 是带装饰的 CSV：
 
 - 首行 `*vpn_servers`，末尾一行 `*`，表头以 `#` 开头；
 - 数据行 15 列，最后一列是 base64 编码的 `.ovpn`；
 - 用 CSV parser 处理带引号的字段，不按逗号 split；
 - 配置解析只提取 `proto`、`remote`、`cipher`，并跳过 `<ca>/<cert>/<key>` 内联块；
-- base64 损坏时保留节点元数据，但 `proto` 为空（该节点不能用于建隧道）；
+- base64 损坏时保留节点元数据，但 `proto` 为空；
 - `Speed` 单位未在 API 文档中明确，排序只用相对值。
 
 建议抓取频率 10–15 分钟；一次响应约 1.3 MB。
@@ -125,21 +156,21 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前测试覆盖：CSV 装饰行、带引号逗号、CRLF、内联配置块、无效 base64、SQLite 原子替换、空抓取拒绝、过滤/排序/limit、配置级联删除、schema 版本保护。
+当前 34 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/错误码、relay、netns 地址规划、DNS 解析、schema 版本保护。
 
 ## 文档
 
-- [docs/architecture.md](docs/architecture.md) — 目标拓扑、netns/路由、DNS、配置安全、生命周期
-- [docs/operations.md](docs/operations.md) — M0 运维、systemd、NAT、验收测试、故障排查
-- [docs/roadmap.md](docs/roadmap.md) — M1–M3 任务、验收标准、决策记录
+- [docs/architecture.md](docs/architecture.md) — 拓扑、netns/路由、DNS、配置安全、生命周期
+- [docs/operations.md](docs/operations.md) — M0/M1 运维、systemd（M2）、NAT、验收测试、故障排查
+- [docs/roadmap.md](docs/roadmap.md) — M1 完成项、M2/M3 任务、决策记录
 
 ## 安全与合规
 
-M0 没有网络监听，也不会执行节点配置。M1 之后：
+M0 没有网络监听，也不会执行节点配置。M1：
 
+- relay 只 bind `127.0.0.1`，agent 只 bind veth 地址；v1 无 SOCKS5 认证，不要暴露到 LAN/公网。
 - 公共节点不可信：出口能看到流量元数据、明文 HTTP/DNS、SNI，能注入/钓鱼；HTTPS 内容仍是端到端加密，但不要把公共节点当匿名或可信出口。
-- 只绑定 `127.0.0.1` 和隧道 veth 地址；v1 无认证，不要暴露到 LAN/公网。
-- 不执行节点配置里的脚本或插件；配置必须经过白名单归一化。
+- 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - VPN Gate 是志愿者实验项目；商用或滥用可能违反其条款，并受当地法律约束。
 
 ## 仓库结构
@@ -152,9 +183,14 @@ M0 没有网络监听，也不会执行节点配置。M1 之后：
 │   ├── lib.rs
 │   ├── api.rs       # API 抓取 + CSV/配置解析
 │   ├── db.rs        # SQLite schema + 事务/查询
-│   ├── model.rs     # 共享数据类型
-│   ├── cli.rs       # clap 定义
-│   └── output.rs    # 表格/统计输出
+│   ├── openvpn.rs   # 配置白名单/归一化
+│   ├── netns.rs     # netns/veth/路由/NAT
+│   ├── tunnel.rs    # 前台隧道生命周期
+│   ├── socks5.rs    # ns 内 SOCKS5 agent
+│   ├── relay.rs     # 127.0.0.1 -> agent relay
+│   ├── model.rs
+│   ├── cli.rs
+│   └── output.rs
 └── docs/
     ├── architecture.md
     ├── operations.md

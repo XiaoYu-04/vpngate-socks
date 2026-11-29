@@ -8,57 +8,56 @@
 - [x] 提取 `proto`、`remote`、`cipher`，跳过内联 `<ca>/<cert>/<key>`
 - [x] SQLite schema v1：`nodes`、`node_configs`、`fetch_runs`
 - [x] 单事务原子替换；空抓取拒绝；失败回滚
-- [x] CLI：`nodes fetch/list/stats`，过滤/排序/limit
-- [x] 14 个单元测试；`cargo fmt --check`、严格 clippy、`cargo test`
-- [x] 真实 API smoke：抓取 97 个节点，列表/统计正常
+- [x] CLI：`nodes fetch/list/show/stats`，过滤/排序/limit
+- [x] 真实 API smoke：抓取 90–100 个节点，列表/统计正常
 
-M0 验收命令：
-
-```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-vpngate-socks nodes fetch
-vpngate-socks nodes list --country JP --proto tcp --limit 5
-vpngate-socks nodes stats
-```
-
-## M1：单隧道
+## M1：单隧道（已完成，前台模式）
 
 目标：一个真实 VPN Gate 节点 → 一个可用的本地 SOCKS5 端点，kill switch 可验证。
 
-任务：
+- [x] `tunnel up <node-id> [--slot N] [--relay-port PORT]` 前台命令
+- [x] netns/veth 创建与清理；`/run/vpngate-socks/t/<slot>/` 目录
+- [x] 配置白名单归一化：`remote` 重写为节点 IP、`dev tun0`、拒绝脚本/plugin/management
+- [x] 在 ns 内启动 openvpn；management unix socket；等待 `CONNECTED,SUCCESS`
+- [x] 添加 `default dev tun0`；确认 ns 内没有 veth 默认路由
+- [x] `vpngate-socks agent`：SOCKS5 greeting/CONNECT、IPv4/IPv6/domain、错误码、超时
+- [x] hickory-resolver + pushed DNS；fallback 1.1.1.1；不使用 `getaddrinfo`
+- [x] relay `127.0.0.1:20000+slot`；直连 `10.200.N.2:1080` 保留
+- [x] agent stats socket：活跃连接数、最后错误
+- [x] 清理：SIGINT/SIGTERM → TERM/KILL 进程组 → 删除 iptables 规则 → `ip netns del`
+- [x] 测试：本地 TCP echo + SOCKS5；配置白名单；DNS 解析
+- [x] 真实节点验收：SOCKS5 出口 IP、kill switch、SIGTERM 清理
 
-- [ ] `tunnel` CLI：`up <node-id> [--slot N]`、`down <slot|id>`、`list`
-- [ ] netns/veth 创建与清理；`/run/vpngate-socks/t/<slot>/` 目录
-- [ ] 配置白名单归一化：`remote` 重写为节点 IP、`dev tun0`、拒绝脚本/plugin/management
-- [ ] 在 ns 内启动 openvpn；management unix socket；等待 `CONNECTED,SUCCESS`
-- [ ] 添加 `default dev tun0`；确认 ns 内没有 veth 默认路由
-- [ ] `vpngate-socks agent`：SOCKS5 greeting/CONNECT、IPv4/IPv6/domain、错误码、超时
-- [ ] hickory-resolver + pushed DNS；fallback 1.1.1.1；不使用 `getaddrinfo`
-- [ ] 可选 relay `127.0.0.1:20000+slot`；直连 `10.200.N.2:1080` 保留
-- [ ] agent stats socket：活跃连接数、最后错误
-- [ ] 清理：SIGTERM pgid → SIGKILL → `ip netns del` → 删除 NAT 规则
-- [ ] 启动对账：清理孤儿 netns/进程
-- [ ] 测试：本地 TCP echo + SOCKS5；配置白名单；DNS 解析
+M1 验收结果（真实节点）：
 
-验收：
+```bash
+sudo vpngate-socks --db /var/lib/vpngate-socks/vpngate.db tunnel up 219.100.37.9:443
+# socks5: 127.0.0.1:20001
+curl --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
+# 219.100.37.233（入口 219.100.37.9，出口可不同）
 
-1. `curl --socks5-hostname 127.0.0.1:2000N https://api.ipify.org` 返回节点出口 IP。
-2. `ip netns exec vgN ip link set tun0 down` 后同一请求失败，不能返回宿主 IP。
-3. kill openvpn 后隧道 Failed，ns 内无出口；重启后无残留。
-4. 节点配置中的 `plugin`/`up`/`script-security` 被拒绝。
+sudo ip netns exec vg1 ip link set tun0 down
+curl --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
+# 失败；不返回宿主公网 IP
+
+sudo kill -TERM <control-pid>
+# netns/veth/iptables/运行目录全部清理
+```
+
+M1 未做（移入 M2）：
+
+- `tunnel down/list` 与常驻 daemon。
+- 启动对账/孤儿清理；当前依赖前台进程的 SIGINT/SIGTERM 清理。
+- 8 隧道池、健康检查、HTTP API、systemd。
 
 ## M2：服务化
 
 目标：8 个并发隧道、控制面、健康检查、systemd。
 
-任务：
-
 - [ ] `vpngate-socks serve`：axum REST，bind `127.0.0.1:8080`
 - [ ] `POST/GET/DELETE /v1/tunnels`；`GET /v1/nodes`
+- [ ] `tunnel down` / `tunnel list` 或等价的服务端 API
 - [ ] slot/IP/端口池；TTL + LRU；第 9 个隧道按策略拒绝/回收
-- [ ] relay 每隧道一个 listener；只 bind loopback
 - [ ] 健康探测：SOCKS5 → ipify/fallback；出口 IP 告警；2 次失败黑名单
 - [ ] 失败重启 ≤2 次，指数退避，再失败换节点
 - [ ] 启动对账、优雅关闭、规则清理
@@ -96,11 +95,11 @@ vpngate-socks nodes stats
 
 | 决策 | 选择 | 备注 |
 |---|---|---|
-| 隧道 | 外置 `openvpn` 2.6 | 纯 Rust 不务实；VPN Gate 无 WireGuard |
+| 隧道 | 外置 `openvpn` 2.6+ | 实测 2.7.0；纯 Rust 不务实；VPN Gate 无 WireGuard |
 | 隔离 | 每隧道 netns + veth | 断线即无默认路由；DNS 不泄漏 |
-| 规模 | 8 个并发 | 先验证稳定性，之后按实测调整 |
+| 规模 | M2 起 8 个并发 | M1 每次前台一个 |
 | 预热 | 不做 | 首个请求承担握手延迟 |
 | 协议 | v1 只 TCP CONNECT | UDP/认证放 M3 |
 | 认证 | v1 无 | 只 bind loopback/veth，不暴露 |
-| 部署 | Linux + systemd | netns 需要 caps |
+| 部署 | M1 root 前台；M2 systemd | netns 需要 caps |
 | 入口 | `127.0.0.1:2000N` relay + 直连 | relay 兼容 localhost:port |

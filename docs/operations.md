@@ -1,6 +1,6 @@
 # 运维
 
-M0 与 M1+ 的运维边界很清楚：M0 只是一个无特权的节点目录工具；M1 之后才需要 root/capabilities、netns、NAT 和 systemd。本文把两者分开，避免把未实现的功能当成现成能力。
+M0 是无特权的节点目录工具；M1 是前台单隧道，需要 root/capabilities、netns 和 NAT；M2 才是常驻服务 + systemd。本文把已实现部分和 M2 设计分开。
 
 ## M0：节点目录
 
@@ -61,9 +61,55 @@ RUST_LOG=vpngate_socks=debug vpngate-socks nodes fetch
 | `nodes: 0` | 还没有成功抓取过；先执行 `nodes fetch` |
 | 列表为空但 `nodes` 非 0 | 过滤器过严；放宽 `--country/--proto/--min-speed/--max-ping` |
 
-## M1/M2：服务化
+## M1：单隧道（前台，已实现）
 
-以下内容尚未实现，是 M1/M2 的部署目标。
+### 运行
+
+依赖：Linux、root（或 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`）、`openvpn` 2.6+（实测 2.7.0）、`iptables`、`/dev/net/tun`。
+
+```bash
+DB=/var/lib/vpngate-socks/vpngate.db
+sudo mkdir -p /var/lib/vpngate-socks
+
+sudo vpngate-socks --db "$DB" nodes fetch
+sudo vpngate-socks --db "$DB" nodes list --country JP --proto tcp --limit 5
+sudo vpngate-socks --db "$DB" tunnel up 219.100.37.9:443
+```
+
+另一个终端：
+
+```bash
+curl --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
+```
+
+`tunnel up` 默认取第一个空闲 slot，relay 端口为 `20000+slot`；可用 `--slot`、`--relay-port` 覆盖。Ctrl-C 或 SIGTERM 停止。
+
+### 数据库权限
+
+M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目录（如 `/var/lib/vpngate-socks`），避免 root 创建 `-wal`/`-shm` 后普通用户无法写。M2 会改为专用 service user + capabilities。
+
+### 生命周期与日志
+
+- slot 1..254；netns/veth 名称 `vg<slot>`；地址 `10.200.<slot>.1/30`、`10.200.<slot>.2/30`。
+- 运行目录 `/run/vpngate-socks/t/<slot>/`，包含 `client.ovpn`、`openvpn.log`、`agent.log`、`mgmt.sock`、`agent.sock`。
+- 正常退出删除运行目录；失败时保留日志并在 stderr 打印路径。
+- `tunnel up` 自动添加/删除 per-slot NAT、FORWARD、INPUT、OUTPUT 规则，不需要手工 chain。
+- 停止顺序：relay → agent → openvpn 进程组（TERM/KILL）→ iptables → veth → netns。
+- M1 没有 `tunnel down/list`；用前台进程的 Ctrl-C/SIGTERM。
+
+### 验收（已跑通）
+
+真实节点 `219.100.37.9:443`：
+
+- `127.0.0.1:20001` 和 `10.200.1.2:1080` 都返回出口 `219.100.37.233`；
+- pushed DNS `10.233.254.254`；
+- `ip netns exec vg1 ip link set tun0 down` 后，SOCKS5 请求失败（curl exit 97），没有返回宿主公网 IP；
+- SIGTERM 后 `ip netns list`、`ip link show vg1`、per-slot iptables 规则、运行目录全部清理；
+- 宿主网络恢复正常。
+
+## M2：服务化（尚未实现）
+
+以下内容是 M2 的部署目标。
 
 ### 系统用户与目录
 
@@ -74,7 +120,7 @@ sudo install -d -o vpngate-socks -g vpngate-socks -m 0700 /var/lib/vpngate-socks
 
 运行时每个隧道使用 `/run/vpngate-socks/t/<slot>/`（配置、management socket、agent stats socket、日志 ring buffer）。netns 名称 `vg<slot>`，宿主 veth 同名。
 
-### systemd unit（M1 后启用）
+### systemd unit（M2 后启用）
 
 ```ini
 [Unit]
@@ -120,6 +166,8 @@ WantedBy=multi-user.target
 
 ### 内核与 NAT
 
+M1 的 `tunnel up` 已自动管理 per-slot 规则；下面是 M2 服务化时的参考 chain（`10.200.0.0/16` 聚合、`vg+` 通配）。
+
 ```bash
 echo 'net.ipv4.ip_forward=1' | sudo tee /etc/sysctl.d/90-vpngate-socks.conf
 sudo sysctl --system
@@ -153,49 +201,12 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - 停止服务时只删除 `VPNGATE_SOCKS_NAT`/`VPNGATE_SOCKS_FWD` 的跳转和 chain，不要清空全局规则。
 - 只支持 IPv4；ns 内关闭 IPv6，避免旁路。
 
-### 验收测试
+### M2 验收
 
-M1 单隧道：
-
-1. 抓取并选一个节点：`vpngate-socks nodes list --country JP --proto tcp --limit 5`。
-2. 启动隧道（M1 CLI，计划）：`vpngate-socks tunnel up <node-id>`。
-3. 通过返回的 SOCKS5 端点访问：
-
-```bash
-curl --socks5-hostname 127.0.0.1:2000N https://api.ipify.org
-```
-
-返回的 IP 应为节点出口 IP；记录与节点 IP 不一致时只告警（节点可能 NAT）。
-
-kill switch：
-
-```bash
-ip netns exec vgN ip link set tun0 down
-curl --max-time 5 --socks5-hostname 127.0.0.1:2000N https://api.ipify.org
-# 必须失败，不能返回宿主公网 IP
-```
-
-失败关闭：
-
-```bash
-# 找到该隧道的 openvpn 进程组并终止
-kill -TERM -<pgid>
-# 隧道应进入 Failed；ns 内无默认路由；新连接失败
-```
-
-清理与重启：
-
-```bash
-systemctl restart vpngate-socks
-ip netns list | grep '^vg'        # 应为空
-ip link show | grep '^.*vg[0-9]'  # 应为空
-sudo iptables -t nat -S VPNGATE_SOCKS_NAT   # 只剩 MASQUERADE 规则，无 per-tunnel 残留
-```
-
-8 隧道：
-
-- 创建 8 个隧道，确认 relay 端口和 ns 地址不冲突。
-- 第 9 个按策略拒绝或触发 LRU；不要静默复用已有 slot。
+- 同时创建 8 个隧道，确认 relay 端口和 ns 地址不冲突；第 9 个按策略拒绝或触发 LRU。
+- 删除/过期隧道后 netns、veth、iptables 规则全部清理。
+- 杀掉一个 openvpn，健康检查标记失败并换节点，其余隧道不受影响。
+- `systemctl restart vpngate-socks` 后无孤儿，自动对账成功。
 - 8 个隧道同时探测，记录握手延迟和失败率；据此调整上限。
 
 ### 观测
@@ -217,7 +228,7 @@ M2 计划：
 
 ## 安全清单
 
-- M0 不监听端口；M1 以后 relay 只 bind `127.0.0.1`，agent 只 bind veth 地址。
+- M1 relay 只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
 - v1 无 SOCKS5 认证；不要暴露到 LAN/公网。需要暴露时先加 RFC1929 和防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
@@ -233,6 +244,6 @@ M2 计划：
 | `AUTH_FAILED` | 节点配置过期 | 重新抓取；换节点 |
 | `CONNECTED` 但探测失败 | 节点限制探测目标、DNS 失败 | 换 probe fallback；检查 pushed DNS |
 | curl 返回宿主 IP | 默认路由/relay 绑定错误，kill switch 失效 | 立即停止隧道；检查 ns 路由和 relay 目标 |
-| 隧道建立但无流量 | NAT/FORWARD 规则缺失或被 Docker 覆盖 | 检查 `VPNGATE_SOCKS_NAT`/`VPNGATE_SOCKS_FWD` 顺序 |
+| 隧道建立但无流量 | NAT/FORWARD 规则缺失或被 Docker 覆盖 | M1 检查 per-slot 规则；M2 检查 `VPNGATE_SOCKS_NAT`/`VPNGATE_SOCKS_FWD` 顺序 |
 | 端口冲突 | relay 端口被占用 | 换 slot/端口；启动失败要显式报错 |
-| 重启后残留 | 清理顺序错误 | 先杀 pgid，再 `ip netns del`；启动对账 |
+| M1 前台崩溃/清理失败 | 未收到 SIGINT/SIGTERM，或进程组未杀干净 | 手工杀 pgid，删除 `vg*` netns/veth 和 per-slot iptables 规则；M2 启动对账 |
