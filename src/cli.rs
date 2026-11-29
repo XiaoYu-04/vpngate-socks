@@ -1,0 +1,113 @@
+//! Command-line interface for M0.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::model::SortBy;
+
+#[derive(Debug, Parser)]
+#[command(name = "vgd", version, about = "VPN Gate node catalog (M0)")]
+pub struct Cli {
+    /// SQLite database path
+    #[arg(
+        long,
+        global = true,
+        env = "VGD_DB",
+        default_value = "vpngate.db",
+        value_name = "PATH"
+    )]
+    pub db: PathBuf,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Manage the cached VPN Gate node catalog
+    Nodes {
+        #[command(subcommand)]
+        command: NodesCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NodesCommand {
+    /// Fetch the API and atomically replace the catalog
+    Fetch {
+        /// API URL
+        #[arg(
+            long,
+            default_value = "https://www.vpngate.net/api/iphone/",
+            value_name = "URL"
+        )]
+        source: String,
+
+        /// HTTP timeout in seconds
+        #[arg(long, default_value_t = 30, value_name = "SECS")]
+        timeout: u64,
+    },
+
+    /// List cached nodes
+    List {
+        /// ISO country code, case-insensitive (e.g. JP)
+        #[arg(long, value_name = "CC")]
+        country: Option<String>,
+
+        /// Filter by tunnel protocol
+        #[arg(long, value_enum, value_name = "PROTO")]
+        proto: Option<Proto>,
+
+        /// Minimum API Speed value (relative, not a byte rate)
+        #[arg(long, value_name = "N")]
+        min_speed: Option<i64>,
+
+        /// Maximum API Ping value in milliseconds
+        #[arg(long, value_name = "MS")]
+        max_ping: Option<i64>,
+
+        /// Sort order
+        #[arg(long, value_enum, default_value = "score", value_name = "FIELD")]
+        sort: SortArg,
+
+        /// Maximum rows; 0 means all
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        limit: usize,
+    },
+
+    /// Show catalog statistics
+    Stats,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+impl Proto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SortArg {
+    Score,
+    Ping,
+    Speed,
+}
+
+impl From<SortArg> for SortBy {
+    fn from(value: SortArg) -> Self {
+        match value {
+            SortArg::Score => Self::Score,
+            SortArg::Ping => Self::Ping,
+            SortArg::Speed => Self::Speed,
+        }
+    }
+}
