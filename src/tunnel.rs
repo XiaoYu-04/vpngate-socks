@@ -302,6 +302,10 @@ impl Tunnel {
         self.dns
     }
 
+    pub(crate) fn stats_path(&self) -> PathBuf {
+        self.dir.join("agent.sock")
+    }
+
     pub(crate) async fn cleanup(&mut self, keep_logs: bool) {
         if let Some(task) = self.log_task.take() {
             task.abort();

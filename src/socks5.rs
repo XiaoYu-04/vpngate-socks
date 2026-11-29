@@ -731,8 +731,34 @@ impl Stats {
             .ok()
             .and_then(|slot| slot.clone())
             .unwrap_or_default();
-        format!("active={active}\nlast_error={last_error}\n")
+        let (rx_bytes, tx_bytes) = tun_bytes();
+        format!(
+            "active={active}\nlast_error={last_error}\nrx_bytes={rx_bytes}\ntx_bytes={tx_bytes}\n"
+        )
     }
+}
+
+fn tun_bytes() -> (u64, u64) {
+    std::fs::read_to_string("/proc/net/dev")
+        .ok()
+        .and_then(|contents| parse_tun_bytes(&contents))
+        .unwrap_or((0, 0))
+}
+
+fn parse_tun_bytes(contents: &str) -> Option<(u64, u64)> {
+    for line in contents.lines() {
+        let Some((name, values)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim() != "tun0" {
+            continue;
+        }
+        let fields: Vec<_> = values.split_whitespace().collect();
+        let rx_bytes = fields.first()?.parse().ok()?;
+        let tx_bytes = fields.get(8)?.parse().ok()?;
+        return Some((rx_bytes, tx_bytes));
+    }
+    None
 }
 
 struct ActiveGuard {
@@ -973,6 +999,18 @@ mod tests {
         }
         assert_eq!(port, echo.port());
         assert_eq!(&response[offset + 2..length], b"udp");
+    }
+
+    #[test]
+    fn parses_tun_bytes_from_proc_net_dev() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:     120       2    0    0    0     0          0         0      120       2    0    0    0     0       0          0
+  tun0:    1234       9    0    0    0     0          0         0     5678      10    0    0    0     0       0          0
+";
+        assert_eq!(parse_tun_bytes(sample), Some((1234, 5678)));
+        assert_eq!(parse_tun_bytes("  eth0: 1 2 3\n"), None);
     }
 
     #[tokio::test]

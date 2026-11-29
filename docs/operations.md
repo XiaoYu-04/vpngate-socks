@@ -132,11 +132,12 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 - 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
 - `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（默认 3600，1..86400）。
 - 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80`（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
-- API 记录包含 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`；换节点期间 `state=starting`。
+- API 记录包含 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`、`rx_bytes`、`tx_bytes`；换节点期间 `state=starting`。
 - 达到 `--max-tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity。
 - `serve` 启动时只扫描本实例 slot 区间、本实例运行目录和匹配的 `/proc` cmdline；默认实例使用 `/run/vpngate-socks/t/*`，多实例使用 `/run/vpngate-socks/instances/<name>/t/*`。
 - 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
-- `GET /metrics` 提供 Prometheus 文本；`GET /v1/tunnels/{id}/logs?limit=200` 返回该隧道 500 行内存 ring 的尾部。
+- `GET /metrics` 提供 Prometheus 文本，包含每隧道 `vpngate_socks_tunnel_bytes_total{tunnel,direction}`；`GET /v1/tunnels/{id}/logs?limit=200` 返回该隧道 500 行内存 ring 的尾部。
+- 流量：agent 从 ns 内 `/proc/net/dev` 读取 tun0 rx/tx，随 10 秒健康探测上报；控制面按增量累计，换节点后继续累加，重启丢失。
 
 ### 系统用户与目录
 
@@ -285,7 +286,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - `serve` SIGTERM 后停止所有隧道，无 netns/veth/iptables/运行目录残留。
 - systemd 单元以 `vpngate-socks` + ambient caps 启动，`CapEff` 含 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；openvpn/agent 成功建链，SOCKS5 出口可用。
 - `systemctl restart` 有活跃隧道时正常停止并清理；SIGKILL 主进程后 systemd 自动重启，无 netns/进程/iptables 残留。
-- `/metrics` 返回 `vpngate_socks_tunnels{state=...}`、创建/删除/探测计数；`/v1/tunnels/{id}/logs` 返回 openvpn/agent 尾部日志。
+- `/metrics` 返回 `vpngate_socks_tunnels{state=...}`、创建/删除/探测计数和每隧道字节计数；`/v1/tunnels/{id}/logs` 返回 openvpn/agent 尾部日志。
 - 8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测 0 失败；DELETE 后全部清理。
 - 控制面默认只 bind `127.0.0.1`。
 
@@ -417,14 +418,16 @@ M3 已验收：
 - 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
 - 面板：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；无 JS/console 错误。
 - 告警：`/v1/alerts` 记录 capacity eviction 和 node_start_failed；健康探测写入 `exit_ip`；节点 IP `219.100.37.88`、出口 `219.100.37.238` 触发 `exit_ip_mismatch`，面板显示最近告警。
+- 流量计数：真实隧道经 SOCKS5 下载 200000 字节后，`/v1/tunnels` 的 `rx_bytes` 从 773 增至 226921、`tx_bytes` 从 949 增至 11585；`/metrics` 与面板 RX/TX 一致；节点替换后累计值继续增长。
 - EWMA：`serve::tests::ewma_moves_toward_probe_outcomes` 验证成功/失败更新；进程内评分用于 `country` 候选和 replacement。
 - API 认证：未配置 token 时 `/v1/tunnels` 200；配置后无 token 401（JSON + `WWW-Authenticate: Bearer`），带 token 200/创建/删除/日志成功；`/healthz`、`/metrics`、`/dashboard` 保持 200；`/v1/pac` 未配置 PAC 时返回 409 而非 401，证明认证豁免；面板从 `sessionStorage` 读取 token 后加载隧道和告警。
 - 多实例：a/slot 1 与 b/slot 9 同时运行，`vg1`/`vg9`、`20001`/`20009`、独立运行目录；SIGKILL a 重启只清理 vg1，b 的隧道和出口仍可用。
 
 ## 观测（M2 已实现）
 
-- `/metrics`：隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测/告警计数。
+- `/metrics`：隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测/告警计数，以及每隧道 `vpngate_socks_tunnel_bytes_total{tunnel,direction}`。
 - `/v1/alerts`：最近告警 ring，面板显示最近 8 条。
+- `/v1/tunnels`：`rx_bytes`/`tx_bytes` 为累计 tun0 收发字节，10 秒采样；面板显示 RX/TX。
 - 每隧道 500 行 openvpn/agent 内存 ring；`GET /v1/tunnels/{id}/logs?limit=N`。
 - 日志字段：`tunnel_id`、`slot`、`node_ip`、`country`、`state`。
 

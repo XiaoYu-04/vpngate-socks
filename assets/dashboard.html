@@ -102,7 +102,7 @@
   .panel-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
   .stamp { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
   .table-wrap { overflow: auto; }
-  table { width: 100%; border-collapse: collapse; min-width: 960px; }
+  table { width: 100%; border-collapse: collapse; min-width: 1080px; }
   th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
   th {
     position: sticky; top: 0; z-index: 1; background: var(--panel-strong);
@@ -197,6 +197,8 @@
             <th scope="col">SOCKS5</th>
             <th scope="col">Direct</th>
             <th scope="col">Exit IP</th>
+            <th scope="col">RX</th>
+            <th scope="col">TX</th>
             <th scope="col">TTL</th>
             <th scope="col">Health failures</th>
             <th scope="col">Last probe</th>
@@ -205,7 +207,7 @@
           </tr>
         </thead>
         <tbody id="tunnels-body">
-          <tr><td class="empty" colspan="12">Loading…</td></tr>
+          <tr><td class="empty" colspan="14">Loading…</td></tr>
         </tbody>
       </table>
     </div>
@@ -257,6 +259,20 @@ function formatTime(seconds) {
   const number = Number(seconds);
   if (!Number.isFinite(number) || number <= 0) return "—";
   return timeFormat.format(new Date(number * 1000));
+}
+
+function formatBytes(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) return "—";
+  if (number < 1024) return `${formatCount(number)} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let scaled = number;
+  let unit = 0;
+  while (scaled >= 1024 && unit < units.length - 1) {
+    scaled /= 1024;
+    unit += 1;
+  }
+  return `${scaled.toFixed(scaled >= 10 ? 1 : 2)} ${units[unit]}`;
 }
 
 function formatTtl(expiresAt) {
@@ -325,7 +341,7 @@ function renderTunnels(tunnels) {
   if (!Array.isArray(tunnels) || tunnels.length === 0) {
     const row = document.createElement("tr");
     const empty = cell("No tunnels", "empty");
-    empty.colSpan = 12;
+    empty.colSpan = 14;
     row.appendChild(empty);
     body.appendChild(row);
     return;
@@ -339,6 +355,8 @@ function renderTunnels(tunnels) {
     row.appendChild(cell(tunnel.socks5 || "—", "mono"));
     row.appendChild(cell(tunnel.direct || "—", "mono"));
     row.appendChild(cell(tunnel.exit_ip || "—", "mono"));
+    row.appendChild(cell(formatBytes(tunnel.rx_bytes), "mono", tunnel.rx_bytes == null ? "" : `${formatCount(tunnel.rx_bytes)} bytes`));
+    row.appendChild(cell(formatBytes(tunnel.tx_bytes), "mono", tunnel.tx_bytes == null ? "" : `${formatCount(tunnel.tx_bytes)} bytes`));
     row.appendChild(cell(formatTtl(tunnel.expires_at), "", formatTime(tunnel.expires_at)));
     row.appendChild(cell(String(tunnel.health_failures ?? 0), Number(tunnel.health_failures) > 0 ? "health-warn" : "muted"));
     row.appendChild(cell(formatTime(tunnel.last_probe_at), "muted"));

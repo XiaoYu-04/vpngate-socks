@@ -160,13 +160,15 @@ curl -H "Authorization: Bearer $(sudo cat /etc/vpngate-socks/api.token)" \
   http://127.0.0.1:8080/v1/tunnels
 ```
 
-`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`last_used_at`/`exit_ip`/`health_failures`/`last_probe_at`/`last_error`。TTL 到期的隧道由后台 reaper 停止并清理。
+`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`last_used_at`/`exit_ip`/`health_failures`/`last_probe_at`/`last_error`/`rx_bytes`/`tx_bytes`。TTL 到期的隧道由后台 reaper 停止并清理。
 
 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80` 的出口 IP（HTTP 失败时回退到 443 CONNECT）。每次探测结果更新进程内 EWMA 成功率（`alpha=0.3`，初值 `0.5`）；按 `country` 选节点和换节点时优先选择当前分数最高的候选（仍受 API 排序和 100 个候选上限约束）。连续 2 次失败或 openvpn 退出时：把当前节点加入 10 分钟黑名单，在同一 slot/relay 端口上重建，最多尝试 3 个替代节点；换节点期间 API `state` 为 `starting`，成功后恢复 `running`，客户端端口不变。
 
 达到 `--max-tunnels` 时，新创建会淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入会更新 `last_used_at`，健康探测走直连不会污染 LRU。`serve` 启动时只扫描本实例 slot 区间、本实例运行目录和匹配的进程 cmdline，清理上次崩溃残留，不触碰其他实例。
 
-每个隧道在内存中保留 openvpn/agent 日志 ring（500 行，行前缀 `openvpn:`/`agent:`）；`GET /v1/tunnels/{id}/logs` 返回 JSON `{id, lines}`。`/metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL、换节点和健康探测计数。
+流量：agent 在 ns 内读取 `/proc/net/dev` 的 `tun0` 收发字节，控制面随健康探测每 10 秒采样一次，按增量累计（换节点后继续累加），通过 `/v1/tunnels` 的 `rx_bytes`/`tx_bytes` 和 `/metrics` 的 `vpngate_socks_tunnel_bytes_total{tunnel,direction}` 暴露。计数只存在内存，重启丢失，精度受 10 秒采样间隔限制。
+
+每个隧道在内存中保留 openvpn/agent 日志 ring（500 行，行前缀 `openvpn:`/`agent:`）；`GET /v1/tunnels/{id}/logs` 返回 JSON `{id, lines}`。`/metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL、换节点、健康探测计数和每隧道 `vpngate_socks_tunnel_bytes_total{tunnel,direction}`。
 
 UDP ASSOCIATE 使用同一 SOCKS5 端口：TCP 控制连接发 `CMD=3`，回复的 `BND.ADDR:BND.PORT` 就是 `127.0.0.1:2000N`；客户端随后把带 SOCKS5 UDP 头的报文发到该 UDP 端口。v1 支持 IPv4、要求 `FRAG=0`，每个隧道同时只支持一个 UDP 关联。
 
@@ -191,7 +193,7 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/TTL/错误和最近告警。配置 API token 后，页面在 401 时弹窗索取 token，存放在 `sessionStorage`（不落盘）；顶部 `Token` 按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。配置 API token 后，页面在 401 时弹窗索取 token，存放在 `sessionStorage`（不落盘）；顶部 `Token` 按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽、出口 IP 变化和 `exit_ip_mismatch`。健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测到出口 IP 时若与节点 IP 不同，发 `exit_ip_mismatch`（warning），提示节点侧可能是 NAT，不判失败；后续变化发 `exit_ip_changed`。HTTP 探测失败会回退到 443 CONNECT 健康检查。
 
@@ -265,7 +267,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 55 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
+当前 58 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
 
 ## 文档
 

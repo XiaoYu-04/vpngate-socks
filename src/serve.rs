@@ -20,7 +20,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -652,6 +652,31 @@ struct Metrics {
 }
 
 #[derive(Default)]
+struct TrafficCounters {
+    rx_bytes: u64,
+    tx_bytes: u64,
+    last_rx_bytes: u64,
+    last_tx_bytes: u64,
+}
+
+impl TrafficCounters {
+    fn update(&mut self, rx_bytes: u64, tx_bytes: u64) {
+        self.rx_bytes = self
+            .rx_bytes
+            .saturating_add(counter_delta(rx_bytes, self.last_rx_bytes));
+        self.tx_bytes = self
+            .tx_bytes
+            .saturating_add(counter_delta(tx_bytes, self.last_tx_bytes));
+        self.last_rx_bytes = rx_bytes;
+        self.last_tx_bytes = tx_bytes;
+    }
+}
+
+fn counter_delta(current: u64, previous: u64) -> u64 {
+    current.checked_sub(previous).unwrap_or(current)
+}
+
+#[derive(Default)]
 struct NodeScores {
     scores: Mutex<HashMap<String, f64>>,
 }
@@ -703,6 +728,7 @@ struct TunnelRecord {
     direct: SocketAddr,
     dns: Option<Ipv4Addr>,
     exit_ip: Option<String>,
+    traffic: TrafficCounters,
     created_at: i64,
     expires_at: i64,
     activity: Arc<AtomicI64>,
@@ -744,6 +770,8 @@ struct TunnelDto {
     direct: Option<String>,
     dns: Option<String>,
     exit_ip: Option<String>,
+    rx_bytes: u64,
+    tx_bytes: u64,
     created_at: i64,
     expires_at: i64,
     last_used_at: i64,
@@ -766,6 +794,8 @@ impl From<&TunnelRecord> for TunnelDto {
             direct: Some(record.direct.to_string()),
             dns: record.dns.map(|dns| dns.to_string()),
             exit_ip: record.exit_ip.clone(),
+            rx_bytes: record.traffic.rx_bytes,
+            tx_bytes: record.traffic.tx_bytes,
             created_at: record.created_at,
             expires_at: record.expires_at,
             last_used_at: record
@@ -933,6 +963,7 @@ impl Manager {
                 direct,
                 dns: None,
                 exit_ip: None,
+                traffic: TrafficCounters::default(),
                 created_at,
                 expires_at: created_at.saturating_add(ttl_secs),
                 activity,
@@ -1203,6 +1234,13 @@ impl Manager {
         self.scores.note(node_id, success);
     }
 
+    fn note_traffic(&self, id: &str, rx_bytes: u64, tx_bytes: u64) {
+        let mut state = self.lock();
+        if let Some(record) = state.tunnels.get_mut(id) {
+            record.traffic.update(rx_bytes, tx_bytes);
+        }
+    }
+
     fn alert(
         &self,
         severity: &'static str,
@@ -1277,6 +1315,34 @@ impl Manager {
             "vpngate_socks_alerts_total {}\n",
             self.alerts.total()
         ));
+        let traffic: Vec<_> = {
+            let state = self.lock();
+            let mut traffic: Vec<_> = state
+                .tunnels
+                .values()
+                .map(|record| {
+                    (
+                        record.id.clone(),
+                        record.traffic.rx_bytes,
+                        record.traffic.tx_bytes,
+                    )
+                })
+                .collect();
+            traffic.sort_by(|left, right| left.0.cmp(&right.0));
+            traffic
+        };
+        out.push_str(
+            "# HELP vpngate_socks_tunnel_bytes_total Bytes observed through tun0, accumulated across replacements\n",
+        );
+        out.push_str("# TYPE vpngate_socks_tunnel_bytes_total counter\n");
+        for (id, rx_bytes, tx_bytes) in traffic {
+            out.push_str(&format!(
+                "vpngate_socks_tunnel_bytes_total{{tunnel=\"{id}\",direction=\"rx\"}} {rx_bytes}\n"
+            ));
+            out.push_str(&format!(
+                "vpngate_socks_tunnel_bytes_total{{tunnel=\"{id}\",direction=\"tx\"}} {tx_bytes}\n"
+            ));
+        }
         for (name, help, value) in [
             (
                 "vpngate_socks_tunnels_created_total",
@@ -1469,6 +1535,7 @@ async fn supervise(
                 let endpoint = tunnel.endpoint();
                 let direct = tunnel.direct();
                 let dns = tunnel.dns();
+                let stats_path = tunnel.stats_path();
                 if let Err(error) = manager.mark_running(&id, endpoint, dns) {
                     if let Some(sender) = ready_tx.take() {
                         let _ = sender.send(Err(error));
@@ -1486,6 +1553,7 @@ async fn supervise(
                     manager.clone(),
                     id.clone(),
                     direct,
+                    stats_path,
                     stop_rx.clone(),
                     credentials.clone(),
                     health_tx,
@@ -1633,6 +1701,7 @@ async fn health_loop(
     manager: Arc<Manager>,
     id: String,
     probe_addr: SocketAddr,
+    stats_path: PathBuf,
     stop_rx: watch::Receiver<bool>,
     credentials: Option<Arc<Credentials>>,
     fail_tx: oneshot::Sender<()>,
@@ -1643,6 +1712,10 @@ async fn health_loop(
     loop {
         if *stop_rx.borrow() {
             return;
+        }
+
+        if let Ok((rx_bytes, tx_bytes)) = read_agent_stats(&stats_path).await {
+            manager.note_traffic(&id, rx_bytes, tx_bytes);
         }
 
         let result = timeout(PROBE_TIMEOUT, probe(probe_addr, credentials.as_deref())).await;
@@ -1668,6 +1741,27 @@ async fn health_loop(
             _ = wait_stop(stop_rx.clone()) => return,
         }
     }
+}
+
+async fn read_agent_stats(path: &Path) -> Result<(u64, u64)> {
+    let mut stream = timeout(Duration::from_secs(2), UnixStream::connect(path)).await??;
+    let mut body = String::new();
+    timeout(Duration::from_secs(2), stream.read_to_string(&mut body)).await??;
+    let rx_bytes =
+        stats_value(&body, "rx_bytes").ok_or_else(|| anyhow!("agent stats missing rx_bytes"))?;
+    let tx_bytes =
+        stats_value(&body, "tx_bytes").ok_or_else(|| anyhow!("agent stats missing tx_bytes"))?;
+    Ok((rx_bytes, tx_bytes))
+}
+
+fn stats_value(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        line.strip_prefix(key)?
+            .strip_prefix('=')?
+            .trim()
+            .parse()
+            .ok()
+    })
 }
 
 async fn probe(endpoint: SocketAddr, credentials: Option<&Credentials>) -> Result<Option<IpAddr>> {
@@ -1954,6 +2048,29 @@ mod tests {
         );
         assert!(choose_slot(Some(1), &used_ns, &used_records, &Instance::default()).is_err());
         assert!(choose_slot(Some(0), &used_ns, &used_records, &Instance::default()).is_err());
+    }
+
+    #[test]
+    fn traffic_counters_handle_counter_reset() {
+        let mut traffic = TrafficCounters::default();
+        traffic.update(100, 200);
+        assert_eq!((traffic.rx_bytes, traffic.tx_bytes), (100, 200));
+        traffic.update(150, 250);
+        assert_eq!((traffic.rx_bytes, traffic.tx_bytes), (150, 250));
+        traffic.update(10, 20);
+        assert_eq!((traffic.rx_bytes, traffic.tx_bytes), (160, 270));
+        traffic.update(0, 0);
+        assert_eq!((traffic.rx_bytes, traffic.tx_bytes), (160, 270));
+        traffic.update(5, 7);
+        assert_eq!((traffic.rx_bytes, traffic.tx_bytes), (165, 277));
+    }
+
+    #[test]
+    fn parses_agent_stats_fields() {
+        let text = "active=0\nlast_error=\nrx_bytes=123\ntx_bytes=456\n";
+        assert_eq!(stats_value(text, "rx_bytes"), Some(123));
+        assert_eq!(stats_value(text, "tx_bytes"), Some(456));
+        assert_eq!(stats_value(text, "rx_bytes_extra"), None);
     }
 
     #[test]

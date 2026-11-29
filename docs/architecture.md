@@ -31,7 +31,7 @@ v1 非目标：
 | 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs；8 并发已验收 |
 | 控制面认证 | 可选 bearer token 文件；默认关闭 | 不引入用户库/会话；loopback 默认，token 只保护 `/v1/*`（PAC 除外） |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
-| 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
+| 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；流量字节由 agent 读 ns 内 `/proc/net/dev` 的 tun0 计数 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家、多实例 | 先验证稳定性；M2 按需创建，M3 可选预热/分片 |
 | 多实例 | 独立实例名、全局 slot 区间、运行目录 | 地址/netns/端口/NAT 由 slot 派生，不共享 slot |
@@ -85,6 +85,7 @@ CLI: nodes list / nodes stats
 - 已实现：`packaging/vpngate-socks.service`，专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；`StateDirectory`、共享 `/run/vpngate-socks`、私有 xtables lock、`/run/netns` 权限、systemd 停机和崩溃重启。
 - 已实现：`GET /metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
 - 已实现：每隧道 500 行 openvpn/agent 日志 ring；`GET /v1/tunnels/{id}/logs?limit=N` 返回最近 N 行（默认 200）。
+- 已实现：agent statistics socket 除 active/last_error 外上报 ns 内 `tun0` 的 `rx_bytes`/`tx_bytes`；控制面每 10 秒随健康探测采样，按 delta 累计到 `TunnelRecord`，替换节点后继续累加。API DTO 暴露 `rx_bytes`/`tx_bytes`，`/metrics` 暴露 `vpngate_socks_tunnel_bytes_total{tunnel,direction}`。计数只在内存，进程重启丢失。
 - 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启、metrics/logs 查询、8 隧道并发。
 - 已实现：进程内 EWMA 成功率评分，健康探测成功/失败更新；`country` 选节点和 replacement 优先最高分候选（初值 0.5，`alpha=0.3`）。
 - 已实现：可选 bearer token 控制面认证，详见 M3 和 API 章节。
@@ -190,7 +191,8 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 首次观测到出口 IP 且与节点 IP 不同 → `exit_ip_mismatch`（warning，提示节点侧 NAT），不判失败；后续成功探测变化 → `exit_ip_changed`。换节点时清空，避免旧出口误报。
 - 每次探测成功/失败更新 `NodeScores` 的 EWMA（`alpha=0.3`，初值 0.5）；`country` 选节点和 replacement 使用该分数。仅进程内，重启丢失。
 - 告警消息在入 ring 前截断到 800 字符，日志同样使用截断后的消息。
-- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；55 个测试。
+- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；58 个测试。
+- 流量计数已实测：真实隧道经 SOCKS5 下载 200000 字节后，`rx_bytes` 226921、`tx_bytes` 11585，`/metrics` 同名 counter 与面板 RX/TX 一致；节点替换后累计值继续增长。
 
 ### 多实例隔离
 
@@ -199,7 +201,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 默认实例 `default` 运行目录仍为 `/run/vpngate-socks/t/<slot>`；其他实例为 `/run/vpngate-socks/instances/<name>/t/<slot>`。
 - 启动对账只扫描本实例的 slot 区间/运行目录，进程 cmdline 必须匹配本实例运行目录；因此一个实例重启不会杀另一个实例的 netns/进程。
 - API、dashboard、PAC 和指标各自属于实例自己的 HTTP 监听端口；tunnel ID 为全局 `t<slot>`。
-- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；55 个测试。
+- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；58 个测试。
 
 ## 地址与端口规划
 
@@ -263,12 +265,13 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - `POST /v1/tunnels` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`；创建需要 root。
 - SIGTERM 停止 HTTP server，然后停止所有隧道并清理。
 - 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:80` + HTTP 读取出口 IP；HTTP 失败回退 443 CONNECT。连续 2 次失败或 openvpn 退出 → 黑名单 10 分钟 → 同 slot/relay 重建，最多 3 次。
-- API DTO 暴露 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
+- API DTO 暴露 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`、`rx_bytes`、`tx_bytes`；换节点期间状态为 `starting`。
 - LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay TCP/UDP 接入更新 activity。
 - 启动对账：按实例 slot 区间和运行目录扫描 netns/`/proc`，清理本实例上次崩溃残留。
 - 预热：启动后按国家创建最多 N 个隧道，失败节点短黑名单并重试。
-- 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON、Prometheus 文本和最近告警。
+- 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON、Prometheus 文本和最近告警；表格显示 RX/TX。
 - 告警：health/replacement/capacity/exit-IP 事件写入 200 条 ring。
+- 流量：agent 从 ns 内 `/proc/net/dev` 读 tun0 rx/tx，经 stats socket 上报；控制面采样并累计，API 和 `/metrics` 暴露。
 - systemd：`User=vpngate-socks`、ambient caps、`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 创建共享 `/run/vpngate-socks` 并把 `/run/netns` 交给服务用户，避免单实例停止时删除其他实例运行目录。
 - 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
 - 观测：`/metrics` 是手写 Prometheus 文本（无额外依赖）；每隧道日志由 250ms 轮询 openvpn/agent 文件写入 500 行 ring，API 按 `limit` 取尾部。
@@ -405,6 +408,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - 面板 HTML 公开且只读，数据请求受可选 API token 保护；与 API 一样依赖 loopback bind。
 - 面板每 5 秒轮询，Prometheus 解析失败时状态计数回退到隧道 JSON。
 - 告警只在内存中，进程重启后丢失；没有 webhook/持久化。API 可选 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开。
+- 流量计数每 10 秒采样一次，精度受采样间隔限制；计数只在内存中，重启丢失，不能当计费数据。
 - 8 并发已实测；启动对账只覆盖本实例 slot/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。
 - systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。

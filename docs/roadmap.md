@@ -72,9 +72,10 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 55 个测试；`cargo fmt --check`、严格 clippy
+- [x] 58 个测试；`cargo fmt --check`、严格 clippy
 - [x] EWMA 成功率评分（进程内，探测成功/失败更新）与 `exit_ip_mismatch` 告警
 - [x] 可选控制面 bearer token 认证（`--api-token-file`）
+- [x] 每隧道流量计数：agent 读 ns 内 tun0，控制面累计，API/metrics/面板暴露
 
 M2 当前验收：
 
@@ -100,6 +101,7 @@ M2 当前验收：
 - [x] 多实例隔离：独立实例名、不重叠 slot 区间、运行目录和 scoped reconcile；已实测双实例
 - [x] EWMA 节点评分：探测成功/失败更新进程内分数，`country` 选择/replacement 优先高分
 - [x] 可选 API bearer token：`--api-token-file`，保护除 `/v1/pac` 外的 `/v1/*`；已实测 401/200 与面板 token
+- [x] 每隧道流量计数：tun0 rx/tx 经 agent 上报，API + Prometheus + 面板；已实测下载 200000 字节
 
 ## v1 非目标
 
