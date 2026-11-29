@@ -38,6 +38,7 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_FAILURE_THRESHOLD: u32 = 2;
 const MAX_REPLACEMENTS: u32 = 3;
+const PREWARM_ATTEMPTS: u32 = 3;
 const BLACKLIST_TTL_SECS: i64 = 600;
 
 type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>);
@@ -48,10 +49,16 @@ pub async fn run(
     max_tunnels: usize,
     auth_file: Option<PathBuf>,
     pac_file: Option<PathBuf>,
+    prewarm_count: usize,
+    prewarm_countries: Vec<String>,
 ) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
     }
+    if prewarm_count > max_tunnels {
+        bail!("prewarm must not exceed max_tunnels");
+    }
+    let prewarm_countries = select_prewarm_countries(db_path, prewarm_count, prewarm_countries)?;
     let credentials = auth_file
         .as_deref()
         .map(socks5::load_credentials)
@@ -72,22 +79,70 @@ pub async fn run(
     }
 
     let manager = Arc::new(Manager::new(db_path.to_path_buf(), max_tunnels));
-    let app = router(manager.clone(), auth_file, credentials, pac);
+    let state = AppState {
+        manager: manager.clone(),
+        create_lock: Arc::new(AsyncMutex::new(())),
+        auth_file,
+        credentials,
+        pac,
+    };
+    let app = router(state.clone());
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind HTTP listener on {listen}"))?;
     println!("serving on http://{listen}");
 
+    let prewarm = (!prewarm_countries.is_empty()).then(|| {
+        tracing::info!(?prewarm_countries, "prewarming tunnels");
+        tokio::spawn(prewarm_tunnels(state, prewarm_countries))
+    });
     let reaper = tokio::spawn(reap_loop(manager.clone()));
     let server_result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = shutdown::wait().await;
         })
         .await;
+    if let Some(task) = prewarm {
+        task.abort();
+    }
     reaper.abort();
     manager.shutdown_all().await;
     server_result.context("run HTTP server")?;
     Ok(())
+}
+
+fn select_prewarm_countries(
+    db_path: &Path,
+    count: usize,
+    requested: Vec<String>,
+) -> Result<Vec<String>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let candidates = if requested.is_empty() {
+        let db = Db::open(db_path).context("open database for prewarm")?;
+        db.stats()
+            .context("read countries for prewarm")?
+            .by_country
+            .into_iter()
+            .map(|(country, _)| country)
+            .collect()
+    } else {
+        requested
+    };
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for country in candidates {
+        let country = country.trim().to_ascii_uppercase();
+        if country.is_empty() || !seen.insert(country.clone()) {
+            continue;
+        }
+        selected.push(country);
+        if selected.len() == count {
+            break;
+        }
+    }
+    Ok(selected)
 }
 
 async fn reap_loop(manager: Arc<Manager>) {
@@ -98,12 +153,7 @@ async fn reap_loop(manager: Arc<Manager>) {
     }
 }
 
-fn router(
-    manager: Arc<Manager>,
-    auth_file: Option<PathBuf>,
-    credentials: Option<Arc<Credentials>>,
-    pac: Option<Arc<PacConfig>>,
-) -> Router {
+fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
@@ -112,13 +162,7 @@ fn router(
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
         .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
-        .with_state(AppState {
-            manager,
-            create_lock: Arc::new(AsyncMutex::new(())),
-            auth_file,
-            credentials,
-            pac,
-        })
+        .with_state(state)
 }
 
 #[derive(Clone)]
@@ -227,12 +271,25 @@ async fn create_tunnel(
     State(state): State<AppState>,
     Json(request): Json<CreateTunnelRequest>,
 ) -> Result<(StatusCode, Json<TunnelDto>), ApiError> {
+    let _create_guard = state.create_lock.lock().await;
+    let dto = create_tunnel_locked(&state, request, true).await?;
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+async fn create_tunnel_locked(
+    state: &AppState,
+    request: CreateTunnelRequest,
+    evict: bool,
+) -> Result<TunnelDto, ApiError> {
     if request.node_id.is_none() && request.country.is_none() {
         return Err(ApiError::bad_request("node_id or country is required"));
     }
 
-    let _create_guard = state.create_lock.lock().await;
-    state.manager.ensure_capacity().await?;
+    if evict {
+        state.manager.ensure_capacity().await?;
+    } else if !state.manager.has_capacity() {
+        return Err(ApiError::conflict("maximum tunnels reached"));
+    }
 
     let active = state.manager.active_node_ids();
     let blacklist = state.manager.blacklist_snapshot();
@@ -303,13 +360,51 @@ async fn create_tunnel(
                 .manager
                 .dto(&reserved.id)
                 .ok_or_else(|| ApiError::internal("tunnel exited before response"))?;
-            Ok((StatusCode::CREATED, Json(dto)))
+            Ok(dto)
         }
         Ok(Ok(Err(error))) => Err(error),
         Ok(Err(_)) => Err(ApiError::internal("tunnel start task dropped")),
         Err(_) => {
             state.manager.request_stop(&reserved.id);
             Err(ApiError::timeout("tunnel start timed out"))
+        }
+    }
+}
+
+async fn prewarm_tunnels(state: AppState, countries: Vec<String>) {
+    for country in countries {
+        if !state.manager.has_capacity() {
+            tracing::warn!(%country, "prewarm stopped: maximum tunnels reached");
+            return;
+        }
+        let mut warmed = false;
+        for attempt in 1..=PREWARM_ATTEMPTS {
+            let _create_guard = state.create_lock.lock().await;
+            let request = CreateTunnelRequest {
+                node_id: None,
+                country: Some(country.clone()),
+                proto: None,
+                slot: None,
+                ttl_sec: None,
+            };
+            match create_tunnel_locked(&state, request, false).await {
+                Ok(dto) => {
+                    tracing::info!(
+                        tunnel = %dto.id,
+                        %country,
+                        relay_port = dto.relay_port,
+                        "prewarmed tunnel"
+                    );
+                    warmed = true;
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%country, attempt, %error, "prewarm attempt failed");
+                }
+            }
+        }
+        if !warmed {
+            tracing::warn!(%country, "prewarm exhausted attempts");
         }
     }
 }
@@ -816,6 +911,10 @@ impl Manager {
         state.tunnels.get(id).map(TunnelDto::from)
     }
 
+    fn has_capacity(&self) -> bool {
+        self.lock().tunnels.len() < self.max_tunnels
+    }
+
     fn endpoints(&self) -> HashMap<String, SocketAddr> {
         let state = self.lock();
         state
@@ -1112,6 +1211,7 @@ async fn supervise(
             }
             Err(error) => {
                 if initial {
+                    manager.blacklist(&node.meta.id, BLACKLIST_TTL_SECS);
                     if let Some(sender) = ready_tx.take() {
                         let _ = sender.send(Err(ApiError::internal(error)));
                     }

@@ -5,7 +5,7 @@
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA/API 认证待做。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929 用户名/密码认证和动态 PAC 已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC 和节点预热已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家。
 
 ## 状态
 
@@ -14,11 +14,11 @@
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
 | M2 | 控制面、8 隧道池、健康检查、systemd | 核心完成：serve/CRUD/池/TTL/健康/LRU/对账/metrics/logs/unit/8 并发 |
-| M3 | UDP ASSOCIATE、RFC1929、PAC、面板 | 进行中：UDP/RFC1929/PAC 已完成 |
+| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板 | 进行中：UDP/RFC1929/PAC/预热已完成 |
 
 M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。EWMA 评分和 API 认证在 M2/M3 后续。
 
-设计决策：外置 `openvpn` 二进制、每隧道一个 netns、支持 TCP CONNECT + IPv4 UDP ASSOCIATE、可选 RFC1929、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
+设计决策：外置 `openvpn` 二进制、每隧道一个 netns、支持 TCP CONNECT + IPv4 UDP ASSOCIATE、可选 RFC1929、启动时可预热 top-N 国家、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
@@ -129,6 +129,8 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 | `--max-tunnels N` | 1..8，默认 8 |
 | `--auth-file PATH` | 可选 RFC1929 credentials；也可用 `VPNGATE_SOCKS_AUTH_FILE` |
 | `--pac-file PATH` | 可选 PAC 规则 JSON；也可用 `VPNGATE_SOCKS_PAC_FILE` |
+| `--prewarm N` | 启动后预热 top-N 国家，默认 0；可用 `VPNGATE_SOCKS_PREWARM` |
+| `--prewarm-country CC,...` | 指定预热国家；也可用 `VPNGATE_SOCKS_PREWARM_COUNTRIES` |
 
 已实现端点：
 
@@ -171,6 +173,8 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 ```
 
 未匹配域名走 `default`（`DIRECT` 或 tunnel id）；规则目标不在 running 状态时返回不可用代理（fail closed），不会回落直连。启用 RFC1929 时 PAC 端点返回 409，避免把无认证 SOCKS5 暴露给浏览器。
+
+节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
 ### `tunnel up <NODE_ID>`
 

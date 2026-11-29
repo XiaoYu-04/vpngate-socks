@@ -97,7 +97,7 @@ M2 当前验收：
 - [x] SOCKS5 UDP ASSOCIATE（IPv4）：agent 在 ns 内 bind UDP，host relay 同端口转发，按 SOCKS5 UDP 头转发；已实测 DNS
 - [x] RFC1929 用户名/密码认证：credentials 文件、method 0x02、TCP/UDP/健康探测共用；已实测
 - [x] PAC：JSON 域名后缀 → tunnel id，`GET /v1/pac` 动态生成，未运行目标 fail-closed；auth 时 409
-- [ ] 节点预热（常用国家 top-K）
+- [x] 节点预热：启动后 top-N 国家各建一个隧道，最多 3 节点重试，不驱逐已有隧道
 - [ ] 指标面板 / 告警
 - [ ] 多实例隔离（独立地址池/端口/NAT chain）
 
@@ -117,7 +117,7 @@ M2 当前验收：
 | 隧道 | 外置 `openvpn` 2.6+ | 实测 2.7.0；纯 Rust 不务实；VPN Gate 无 WireGuard |
 | 隔离 | 每隧道 netns + veth | 断线即无默认路由；DNS 不泄漏 |
 | 规模 | M2 起 8 个并发 | M1 每次前台一个 |
-| 预热 | 不做 | 首个请求承担握手延迟 |
+| 预热 | 启动时 top-N 国家；默认关闭 | 每个国家一个隧道，失败重试/短黑名单 |
 | 协议 | TCP CONNECT + IPv4 UDP + 可选 RFC1929 + PAC | API 认证放 M3 后续 |
 | 认证 | SOCKS5 可选 RFC1929；HTTP API 无认证 | PAC 依赖无认证 SOCKS5；仍只 bind loopback/veth |
 | 部署 | M1 root 前台；M2 systemd | netns 需要 caps |

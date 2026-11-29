@@ -174,7 +174,7 @@ curl -sS http://127.0.0.1:8080/healthz
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`LimitNOFILE=65536`。
 - `KillMode=mixed`：systemd 只向主进程发 SIGTERM，服务并行停止所有隧道；`TimeoutStopSec=45`。
 - `Restart=on-failure`、`RestartSec=2`。
-- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE` 和/或 `VPNGATE_SOCKS_PAC_FILE`。
+- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`、`VPNGATE_SOCKS_PAC_FILE`、`VPNGATE_SOCKS_PREWARM`/`VPNGATE_SOCKS_PREWARM_COUNTRIES`。
 
 验证：
 
@@ -276,7 +276,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE、RFC1929 与 PAC（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC 与预热（已实现）
 
 客户端流程：
 
@@ -329,6 +329,21 @@ VPNGATE_SOCKS_PAC_FILE=/etc/vpngate-socks/pac.json
 
 注意：同时启用认证时 PAC 会返回 409；需要 PAC 时不要设置 auth file。
 
+### 节点预热
+
+```bash
+sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
+  serve --max-tunnels 4 --prewarm 2
+# 或指定国家：
+# serve --prewarm 2 --prewarm-country JP,US
+```
+
+- `--prewarm N` 在 HTTP listener 启动后后台按缓存节点数选 top-N 国家，每国建一个隧道；最多占 `max_tunnels`，不驱逐已有隧道。
+- `--prewarm-country CC,...` 覆盖自动选国；仍需 `--prewarm` 数量限制。
+- 每国最多尝试 3 个节点；初始化失败节点进入 600 秒黑名单。
+- 预热隧道是普通隧道，可通过 `GET /v1/tunnels` 或 PAC 使用；TTL、健康检查、DELETE 一致。
+- 可通过 `VPNGATE_SOCKS_PREWARM` / `VPNGATE_SOCKS_PREWARM_COUNTRIES` 注入 systemd `service.env`。
+
 限制：
 
 - 只支持 IPv4 UDP 目标；IPv6 UDP 目标会被丢弃。
@@ -344,6 +359,7 @@ M3 已验收：
 - agent 日志（debug）显示 `UDP ASSOCIATE opened`、`UDP target send`、`UDP target reply`。
 - RFC1929：无认证/错误密码被拒绝，正确密码完成 TCP 和 UDP；`serve` 健康探测 2 次成功、0 失败，无节点误换。
 - PAC：无活动隧道时规则 fail-closed；创建 t1/t2 后动态返回 20001/20002；auth+PAC 返回 409。
+- 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
 
 ## 观测（M2 已实现）
 

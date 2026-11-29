@@ -52,6 +52,24 @@ pub enum Command {
         /// Optional PAC rules JSON (domain suffix to tunnel id)
         #[arg(long, env = "VPNGATE_SOCKS_PAC_FILE", value_name = "PATH")]
         pac_file: Option<PathBuf>,
+
+        /// Prewarm this many top-country tunnels at startup
+        #[arg(
+            long,
+            default_value_t = 0,
+            env = "VPNGATE_SOCKS_PREWARM",
+            value_name = "N"
+        )]
+        prewarm: usize,
+
+        /// Countries to prewarm instead of top-N (comma-separated)
+        #[arg(
+            long = "prewarm-country",
+            value_delimiter = ',',
+            env = "VPNGATE_SOCKS_PREWARM_COUNTRIES",
+            value_name = "CC"
+        )]
+        prewarm_countries: Vec<String>,
     },
 
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint

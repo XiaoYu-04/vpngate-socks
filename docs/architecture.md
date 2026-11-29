@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929 和 PAC 已实现。EWMA 评分、出口 IP 告警和 API 认证待做。
+本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC 和节点预热已实现。EWMA 评分、出口 IP 告警和 API 认证待做。
 
 ## 目标与非目标
 
@@ -32,7 +32,7 @@ v1 非目标：
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
-| 规模 | M1 前台单隧道；M2 8 个并发，不预热 | 先验证稳定性；M2 按需创建，TTL/LRU 回收 |
+| 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家 | 先验证稳定性；M2 按需创建，M3 可选预热 |
 | 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC | UDP/认证/PAC 已实现 |
 
 ## M0：节点目录
@@ -123,7 +123,7 @@ flowchart LR
 
 M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在；RFC1929 在建链前完成。
 
-## M3：UDP ASSOCIATE、RFC1929 与 PAC（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC 与预热（已实现）
 
 ### UDP ASSOCIATE
 
@@ -153,6 +153,14 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 规则目标或默认 tunnel 不在 running 时返回 `SOCKS5 127.0.0.1:1`（fail closed），不回落直连；未匹配且 default=DIRECT 才直连。
 - RFC1929 启用时 PAC 返回 409：PAC 无法安全携带凭据，避免把无认证 SOCKS5 暴露给浏览器。
 - 已实测：空规则下目标全部 fail-closed；创建 t1/t2 后动态变为 20001/20002；auth+PAC 返回 409。
+
+### 节点预热
+
+- `serve --prewarm N`（或 `VPNGATE_SOCKS_PREWARM`）在 HTTP listener 启动后后台执行，不阻塞 `/healthz`。
+- 默认按缓存节点数选取 top-N 国家；`--prewarm-country JP,US` 可显式指定。每国创建一个隧道，最多占用 `max_tunnels`。
+- 预热使用 `create_lock` 串行化，但不调用 LRU 驱逐；容量被用户占满时停止预热。
+- 每国最多尝试 3 个节点；初始化失败节点进入 600 秒黑名单，下一次尝试选择同国下一节点。
+- 预热隧道是普通记录，查询、PAC、TTL、健康检查和 DELETE 行为一致。
 
 ## 地址与端口规划
 
@@ -218,6 +226,7 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - API DTO 暴露 `last_used_at`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
 - LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay TCP/UDP 接入更新 activity。
 - 启动对账：扫描 netns/运行目录/`/proc`，清理上次崩溃残留。
+- 预热：启动后按国家创建最多 N 个隧道，失败节点短黑名单并重试。
 - systemd：`User=vpngate-socks`、ambient caps、`RuntimeDirectory`/`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 将 `/run/netns` 交给服务用户。
 - 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
 - 观测：`/metrics` 是手写 Prometheus 文本（无额外依赖）；每隧道日志由 250ms 轮询 openvpn/agent 文件写入 500 行 ring，API 按 `limit` 取尾部。
@@ -324,7 +333,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - 探测：通过该隧道的 SOCKS5 访问 `https://api.ipify.org`（带 fallback），
   记录出口 IP 和延迟；出口 IP != 节点 IP 只告警（可能节点 NAT）。
 - 连续 2 次失败 → 黑名单 TTL + 换节点。
-- v1 不预热；首个请求承担握手延迟。
+- 预热可选；未预热的节点首个请求仍承担握手延迟。
 
 ## 故障与泄漏分析
 
@@ -348,7 +357,8 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - 支持 SOCKS5 CONNECT（TCP）、IPv4 UDP ASSOCIATE 和可选 RFC1929；HTTP API 无认证。
 - UDP 不支持 `FRAG!=0`、IPv6 目标；每个隧道同一时间一个 UDP association。
 - PAC 只支持 SOCKS5 代理串，不支持在 PAC 中携带 RFC1929 凭据；因此启用认证时 PAC 端点禁用。
-- 无预热；首次连接延迟高。
+- 预热是 best-effort，不保证每个国家都有可用节点；失败原因写入日志，可通过 API 重试。
+- 预热只在启动时执行，不覆盖后续新增国家；未预热节点首次连接延迟高。
 - 8 并发已实测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。
 - systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。
