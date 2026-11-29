@@ -18,6 +18,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
 use crate::db::Db;
@@ -747,10 +748,16 @@ impl Manager {
             pairs
         };
 
-        for (shutdown, finished) in pairs {
+        for (shutdown, _) in &pairs {
             let _ = shutdown.send(true);
-            let _ = timeout(STOP_TIMEOUT, finished).await;
         }
+        let mut waits = JoinSet::new();
+        for (_, finished) in pairs {
+            waits.spawn(async move {
+                let _ = timeout(STOP_TIMEOUT, finished).await;
+            });
+        }
+        while waits.join_next().await.is_some() {}
     }
 }
 

@@ -4,7 +4,7 @@
 
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
-- **M2**：`serve` 已支持 `/healthz`、`/v1/nodes`、`/v1/tunnels` create/list/delete、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账；systemd/metrics 待做。
+- **M2**：`serve` 已支持 `/healthz`、`/v1/nodes`、`/v1/tunnels` create/list/delete、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；metrics/8 并发压测待做。
 
 ## 状态
 
@@ -12,10 +12,10 @@
 |---|---|---|
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
-| M2 | 控制面、8 隧道池、健康检查、systemd | 进行中：serve + CRUD/池/TTL/健康/LRU/对账 |
+| M2 | 控制面、8 隧道池、健康检查、systemd | 进行中：serve/CRUD/池/TTL/健康/LRU/对账/unit |
 | M3 | UDP ASSOCIATE、RFC1929、PAC、指标 | 未开始 |
 
-M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd/metrics 仍在 M2 后续。
+M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；metrics/8 并发压测仍在 M2 后续。
 
 设计决策：外置 `openvpn` 二进制、每隧道一个 netns、v1 只做 TCP CONNECT、无认证、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
@@ -76,9 +76,9 @@ curl -sS http://127.0.0.1:8080/v1/tunnels
 curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 ```
 
-`POST /v1/tunnels` 支持 `{"node_id":...}` 或 `{"country":"JP","proto":"tcp","slot":2}`。创建需要 root（netns/openvpn）；`/healthz` 和 `/v1/nodes` 不需要。SIGINT/SIGTERM 会停止所有隧道并清理。
+`POST /v1/tunnels` 支持 `{"node_id":...}` 或 `{"country":"JP","proto":"tcp","slot":2}`。手动前台运行需要 root；systemd 单元用专用用户 + caps 创建 netns/openvpn。`/healthz` 和 `/v1/nodes` 不需要 root。SIGINT/SIGTERM 会停止所有隧道并清理。
 
-默认数据库是当前目录的 `vpngate.db`，用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖。M1/M2 创建隧道以 root 运行，建议用 root 可读写的数据库路径；专用 service user + capabilities 还在 M2 后续。
+默认数据库是当前目录的 `vpngate.db`，用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖。手动前台运行需要 root；`packaging/vpngate-socks.service` 使用专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`，安装步骤见 [docs/operations.md](docs/operations.md)。
 
 ## CLI
 

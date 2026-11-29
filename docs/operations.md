@@ -86,7 +86,7 @@ curl --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
 
 ### 数据库权限
 
-M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目录（如 `/var/lib/vpngate-socks`），避免 root 创建 `-wal`/`-shm` 后普通用户无法写。M2 会改为专用 service user + capabilities。
+M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目录（如 `/var/lib/vpngate-socks`），避免 root 创建 `-wal`/`-shm` 后普通用户无法写。M2 单元改用专用 `vpngate-socks` 用户 + capabilities，见下文。
 
 ### 生命周期与日志
 
@@ -109,7 +109,7 @@ M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目�
 
 ## M2：服务化（进行中）
 
-控制面 CRUD/池已实现；systemd、TTL/健康检查等仍是后续目标。
+控制面 CRUD/池/TTL/健康/LRU/对账已实现；systemd 单元已提供，metrics 和 8 并发压测仍是后续目标。
 
 ### 控制面（已实现部分）
 
@@ -127,7 +127,7 @@ curl -sS http://127.0.0.1:8080/v1/tunnels
 curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 ```
 
-- `serve` 默认只 bind `127.0.0.1:8080`；创建隧道需要 root，`/healthz`、`/v1/nodes` 不需要。
+- `serve` 默认只 bind `127.0.0.1:8080`；手动前台创建隧道需要 root，systemd 单元用专用用户 + caps；`/healthz`、`/v1/nodes` 不需要。
 - 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
 - `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（默认 3600，1..86400）。
 - 健康探测每 10 秒通过 ns 内 agent 直连 `api.ipify.org:443`；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
@@ -135,59 +135,65 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 - 达到 `--max-tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity。
 - `serve` 启动时扫描 `vg*` netns、`/run/vpngate-socks/t/*`、`/proc` cmdline，清理上次崩溃残留；不要在已有前台 `tunnel up` 时启动 serve（单实例假设）。
 - 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
-- 当前没有 metrics、systemd；这些在 M2 后续。
+- 当前没有 metrics；8 并发压测待做。
 
 ### 系统用户与目录
 
 ```bash
-sudo useradd --system --home /var/lib/vpngate-socks --shell /usr/sbin/nologin vpngate-socks
-sudo install -d -o vpngate-socks -g vpngate-socks -m 0700 /var/lib/vpngate-socks /run/vpngate-socks
+sudo useradd --system --user-group \
+  --home /var/lib/vpngate-socks --shell /usr/sbin/nologin vpngate-socks
+sudo install -d -o vpngate-socks -g vpngate-socks -m 0700 /var/lib/vpngate-socks
 ```
 
-运行时每个隧道使用 `/run/vpngate-socks/t/<slot>/`（配置、management socket、agent stats socket、日志 ring buffer）。netns 名称 `vg<slot>`，宿主 veth 同名。
+运行时每个隧道使用 `/run/vpngate-socks/t/<slot>/`（配置、management socket、agent stats socket、日志）。netns 名称 `vg<slot>`，宿主 veth 同名。
 
-### systemd unit（M2 后续启用）
+### systemd（已实现）
 
-```ini
-[Unit]
-Description=vpngate-socks VPN Gate SOCKS5 service
-After=network-online.target
-Wants=network-online.target
+安装：
 
-[Service]
-Type=simple
-User=vpngate-socks
-Group=vpngate-socks
-ExecStart=/usr/local/bin/vpngate-socks serve
-Restart=on-failure
-RestartSec=2
-LimitNOFILE=65536
-TimeoutStopSec=20
+```bash
+sudo install -m 0755 target/release/vpngate-socks /usr/local/bin/vpngate-socks
+sudo useradd --system --user-group \
+  --home /var/lib/vpngate-socks --shell /usr/sbin/nologin vpngate-socks
+sudo install -d -o vpngate-socks -g vpngate-socks -m 0700 /var/lib/vpngate-socks
+sudo -u vpngate-socks /usr/local/bin/vpngate-socks nodes fetch \
+  --db /var/lib/vpngate-socks/vpngate.db
+sudo install -D -m 0644 packaging/vpngate-socks.service \
+  /etc/systemd/system/vpngate-socks.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now vpngate-socks
+curl -sS http://127.0.0.1:8080/healthz
+```
 
-RuntimeDirectory=vpngate-socks netns
-RuntimeDirectoryMode=0700
-StateDirectory=vpngate-socks
-StateDirectoryMode=0700
+单元关键设置（完整文件见 `packaging/vpngate-socks.service`）：
 
-AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
-NoNewPrivileges=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-ReadWritePaths=/run/netns /run/vpngate-socks /var/lib/vpngate-socks
+- `User=vpngate-socks`、`AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN`、`CapabilityBoundingSet` 只保留这两项，`NoNewPrivileges=yes`。
+- `StateDirectory=vpngate-socks` + `VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db`；`RuntimeDirectory=vpngate-socks`。
+- `ExecStartPre=+` 确保 `/run/netns` 存在、属于服务用户、权限 0755；unit 的 `ReadWritePaths` 包含 `/run/netns`。
+- `XTABLES_LOCKFILE=/run/vpngate-socks/xtables.lock`，服务用户不需要写全局 `/run/xtables.lock`。
+- `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`LimitNOFILE=65536`。
+- `KillMode=mixed`：systemd 只向主进程发 SIGTERM，服务并行停止所有隧道；`TimeoutStopSec=45`。
+- `Restart=on-failure`、`RestartSec=2`。
 
-[Install]
-WantedBy=multi-user.target
+验证：
+
+```bash
+systemctl show -p AmbientCapabilities -p CapabilityBoundingSet vpngate-socks
+# cap_net_admin cap_sys_admin
+curl -sS -X POST http://127.0.0.1:8080/v1/tunnels \
+  -H 'content-type: application/json' -d '{"node_id":"219.100.37.9:443"}'
+curl -sS --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
+ip netns list
+sudo iptables -S | grep -E 'vg[0-9]'
 ```
 
 说明：
 
 - `ip netns add/exec` 需要 `CAP_SYS_ADMIN`（挂载 `/run/netns` 和 `setns`）；veth/tun/路由/iptables 需要 `CAP_NET_ADMIN`。
-- 先用 root 跑通，再切到 `User=vpngate-socks` + ambient caps；systemd 版本较旧时要确认 ambient caps 生效。
+- `openvpn` 和 agent 由服务用户启动，自动继承 ambient caps；`/dev/net/tun` 必须是服务用户可读写（本机为 0666）；若发行版是 root:tun 0660，需把服务用户加入 `tun` 组或调整 udev。
+- unit 会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需改用 ACL/组权限。
+- `systemctl restart` 会并行停止隧道并清理 netns/veth/iptables；SIGKILL 主进程后 `Restart=on-failure` 自动重启，systemd 清理 cgroup，启动对账再清理 netns/规则残留。
 - 如果使用 Docker，netns 需要 `CAP_SYS_ADMIN`/privileged、`/dev/net/tun`、共享 `/run/netns`，比裸机麻烦；v1 不推荐。
-- `ProtectSystem=strict` 下 `/run/netns`、`/run/vpngate-socks`、`/var/lib/vpngate-socks` 必须可写。
 - 不要在 unit 里加 `PrivateMounts=yes`：netns 的命名挂载会随服务 mount namespace 消失，孤儿清理会变复杂。
 
 ### 内核与 NAT
@@ -240,12 +246,13 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - `--max-tunnels=1` 时创建第二个隧道，日志出现 `evicted LRU tunnel`，新隧道复用 slot/port 并可用。
 - SIGKILL 服务后重启，日志出现 `reconciled stale tunnels count=1`，残留 netns/openvpn/agent/iptables 全部清理。
 - `serve` SIGTERM 后停止所有隧道，无 netns/veth/iptables/运行目录残留。
+- systemd 单元以 `vpngate-socks` + ambient caps 启动，`CapEff` 含 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；openvpn/agent 成功建链，SOCKS5 出口可用。
+- `systemctl restart` 有活跃隧道时正常停止并清理；SIGKILL 主进程后 systemd 自动重启，无 netns/进程/iptables 残留。
 - 控制面默认只 bind `127.0.0.1`。
 
 待验收：
 
 - 8 个隧道并发；第 9 个触发 LRU。
-- `systemctl restart vpngate-socks` 后自动对账。
 - 8 个隧道同时探测，记录握手延迟和失败率。
 
 ### 观测

@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分，以及 M2 控制面（进行中）和 M3 的目标设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池已实现，TTL/健康检查/systemd 仍待做。
+本文描述 M0/M1 已实现的部分，以及 M2 控制面（进行中）和 M3 的目标设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd 已实现，metrics 和 8 并发压测仍待做。
 
 ## 目标与非目标
 
@@ -28,7 +28,7 @@ v1 非目标：
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
 | 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay | 兼容只认 `localhost:port` 的工具；直连地址保留 |
-| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池；TTL/健康检查待做 |
+| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd；metrics/8 并发待做 |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
@@ -80,8 +80,9 @@ CLI: nodes list / nodes stats
 - 已实现：每 10 秒通过 ns 内 agent 直连做 SOCKS5 探测（域名 `api.ipify.org:443`）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
 - 已实现：达到 `max_tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity，健康探测走直连不参与 LRU。
 - 已实现：启动对账扫描 `vg*` netns、运行目录和 `/proc` cmdline，TERM/KILL 残留进程并删除规则/链接/目录。
-- 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理。
-- 待做：Prometheus、日志 ring buffer、systemd unit、8 并发压测。
+- 已实现：`packaging/vpngate-socks.service`，专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；`StateDirectory`/`RuntimeDirectory`、私有 xtables lock、`/run/netns` 权限、systemd 停机和崩溃重启。
+- 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启。
+- 待做：Prometheus、日志 ring buffer、8 并发压测。
 
 ## 拓扑（M1/M2 已实现）
 
@@ -178,7 +179,9 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - API DTO 暴露 `last_used_at`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
 - LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay 接入更新 activity。
 - 启动对账：扫描 netns/运行目录/`/proc`，清理上次崩溃残留。
-- 待做：metrics、systemd。
+- systemd：`User=vpngate-socks`、ambient caps、`RuntimeDirectory`/`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 将 `/run/netns` 交给服务用户。
+- 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
+- 待做：metrics、8 并发。
 
 已实现 API：
 
@@ -299,7 +302,8 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
 - v1 只支持 SOCKS5 CONNECT（TCP），无认证。
 - 无预热；首次连接延迟高。
-- M2 暂无 metrics、systemd；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
+- M2 暂无 metrics、8 并发压测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
+- systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。
 - M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
 - 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。

@@ -46,9 +46,9 @@ sudo kill -TERM <control-pid>
 
 M1 未做（移入 M2）：
 
-- 常驻 daemon 与 HTTP API（M2 已实现基础 CRUD/池）。
-- 启动对账/孤儿清理；当前依赖前台进程或 `serve` 的 SIGINT/SIGTERM 清理。
-- TTL/LRU、健康检查、systemd 仍待做。
+- 常驻 daemon 与 HTTP API：M2 已实现。
+- 启动对账/孤儿清理：M2 已实现。
+- TTL/LRU、健康检查、systemd：M2 已实现；metrics/8 并发待做。
 
 ## M2：控制面（进行中）
 
@@ -67,13 +67,14 @@ M1 未做（移入 M2）：
 - [x] 失败节点黑名单 10 分钟；同 slot/relay 端口重建，最多 3 次替代
 - [x] LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay 接入更新 activity
 - [x] 启动对账：扫描 `vg*`/运行目录/`/proc`，TERM/KILL 残留进程并清理规则
+- [x] systemd unit + ambient caps + NAT 参考 chain；`LimitNOFILE=65536`；停机并行等待
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理
+- [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 41 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
 - [ ] 更复杂的节点评分/EWMA、出口 IP 校验告警
-- [ ] systemd unit + caps + NAT 参考 chain；`LimitNOFILE`
 - [ ] Prometheus 指标 + 每隧道日志 ring buffer
 - [ ] 8 个隧道并发压测
 - [ ] 控制面 API 认证（v1 仍只 bind loopback，无认证）
@@ -87,7 +88,8 @@ M2 当前验收：
 5. 已验收：删除 ns 默认路由后健康探测失败，自动换节点且 relay 端口不变；旧节点黑名单。
 6. 已验收：`--max-tunnels=1` 创建第二个隧道触发 LRU，新隧道复用 slot/port。
 7. 已验收：SIGKILL 服务后重启，启动对账清理残留 netns/openvpn/agent/iptables。
-8. 待验收：8 隧道并发、systemd 重启对账。
+8. 已验收：systemd 专用用户 + caps、启停、重启和 SIGKILL 自动重启清理。
+9. 待验收：8 隧道并发。
 
 ## M3：增强
 

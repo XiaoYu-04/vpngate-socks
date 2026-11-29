@@ -1,0 +1,42 @@
+[Unit]
+Description=VPN Gate SOCKS5 service
+Documentation=https://github.com/XiaoYu-04/vpngate-socks
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=vpngate-socks
+Group=vpngate-socks
+WorkingDirectory=/var/lib/vpngate-socks
+Environment=VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db
+Environment=XTABLES_LOCKFILE=/run/vpngate-socks/xtables.lock
+ExecStartPre=+/usr/bin/install -d -m 0755 /run/netns
+ExecStartPre=+/usr/bin/chown vpngate-socks:vpngate-socks /run/netns
+ExecStartPre=+/usr/bin/chmod 0755 /run/netns
+ExecStart=/usr/local/bin/vpngate-socks serve --listen 127.0.0.1:8080 --max-tunnels 8
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=45
+LimitNOFILE=65536
+UMask=0077
+
+RuntimeDirectory=vpngate-socks
+RuntimeDirectoryMode=0700
+StateDirectory=vpngate-socks
+StateDirectoryMode=0700
+
+AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/run/netns /run/vpngate-socks /var/lib/vpngate-socks
+
+[Install]
+WantedBy=multi-user.target
