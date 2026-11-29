@@ -156,6 +156,7 @@
     </div>
     <div class="header-actions">
       <span id="status" class="pill live" aria-live="polite">Live</span>
+      <button id="token" type="button" title="Set API bearer token">Token</button>
       <button id="refresh" type="button">Refresh</button>
     </div>
   </header>
@@ -236,8 +237,11 @@
 <script>
 "use strict";
 const REFRESH_MS = 5000;
+const TOKEN_KEY = "vpngate-socks-api-token";
 const $ = (id) => document.getElementById(id);
 $("console-endpoint").textContent = window.location.host;
+let apiToken = sessionStorage.getItem(TOKEN_KEY) || "";
+let tokenPrompted = false;
 const numberFormat = new Intl.NumberFormat("en-US");
 const timeFormat = new Intl.DateTimeFormat("en-GB", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit"
@@ -399,6 +403,25 @@ function renderAlerts(alerts) {
   }
 }
 
+function authHeaders() {
+  return apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
+}
+
+async function authorizedFetch(url) {
+  let response = await fetch(url, { cache: "no-store", headers: authHeaders() });
+  if (response.status === 401 && !tokenPrompted) {
+    tokenPrompted = true;
+    const entered = window.prompt("API token required (leave empty to cancel)");
+    if (entered) {
+      apiToken = entered.trim();
+      if (apiToken) sessionStorage.setItem(TOKEN_KEY, apiToken);
+      else sessionStorage.removeItem(TOKEN_KEY);
+      response = await fetch(url, { cache: "no-store", headers: authHeaders() });
+    }
+  }
+  return response;
+}
+
 function setStatus(kind, text) {
   const status = $("status");
   status.className = `pill ${kind}`;
@@ -416,12 +439,12 @@ async function refresh() {
   refreshing = true;
   $("refresh").disabled = true;
   try {
-    const [tunnelsResponse, metricsResponse, alertsResponse] = await Promise.all([
-      fetch("/v1/tunnels", { cache: "no-store" }),
-      fetch("/metrics", { cache: "no-store" }),
-      fetch("/v1/alerts?limit=8", { cache: "no-store" })
-    ]);
+    const tunnelsResponse = await authorizedFetch("/v1/tunnels");
     if (!tunnelsResponse.ok) throw new Error(`/v1/tunnels HTTP ${tunnelsResponse.status}`);
+    const [metricsResponse, alertsResponse] = await Promise.all([
+      fetch("/metrics", { cache: "no-store" }),
+      authorizedFetch("/v1/alerts?limit=8")
+    ]);
     if (!metricsResponse.ok) throw new Error(`/metrics HTTP ${metricsResponse.status}`);
     if (!alertsResponse.ok) throw new Error(`/v1/alerts HTTP ${alertsResponse.status}`);
     const tunnels = await tunnelsResponse.json();
@@ -443,6 +466,15 @@ async function refresh() {
 }
 
 $("refresh").addEventListener("click", refresh);
+$("token").addEventListener("click", () => {
+  const entered = window.prompt("API bearer token (empty to clear)", apiToken);
+  if (entered === null) return;
+  apiToken = entered.trim();
+  tokenPrompted = false;
+  if (apiToken) sessionStorage.setItem(TOKEN_KEY, apiToken);
+  else sessionStorage.removeItem(TOKEN_KEY);
+  refresh();
+});
 setInterval(refresh, REFRESH_MS);
 refresh();
 </script>

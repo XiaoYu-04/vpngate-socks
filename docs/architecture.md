@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板、告警和多实例隔离已实现。EWMA 评分和 API 认证待做。
+本文描述 M0/M1/M2/M3 已实现的设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。节点选择使用进程内 EWMA 成功率评分。
 
 ## 目标与非目标
 
@@ -17,7 +17,7 @@ v1 非目标：
 - 纯 Rust 重写 OpenVPN。
 - WireGuard（VPN Gate 不提供）。
 - macOS/Windows。
-- 预热门节点、IPv6 UDP、HTTP API 认证、GUI、商业多租户。
+- 预热门节点、IPv6 UDP、GUI、商业多租户。
 - 把公共节点当匿名或可信出口。
 
 ## 关键决策
@@ -28,13 +28,14 @@ v1 非目标：
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
 | 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT + UDP ASSOCIATE + RFC1929 | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay（TCP + UDP） | 兼容只认 `localhost:port` 的工具；直连地址保留 |
-| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs；8 并发已验收 |
+| 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs；8 并发已验收 |
+| 控制面认证 | 可选 bearer token 文件；默认关闭 | 不引入用户库/会话；loopback 默认，token 只保护 `/v1/*`（PAC 除外） |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家、多实例 | 先验证稳定性；M2 按需创建，M3 可选预热/分片 |
 | 多实例 | 独立实例名、全局 slot 区间、运行目录 | 地址/netns/端口/NAT 由 slot 派生，不共享 slot |
-| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC | UDP/认证/PAC 已实现 |
+| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC；可选 API token | UDP/认证/PAC/API token 已实现 |
 
 ## M0：节点目录
 
@@ -72,7 +73,7 @@ CLI: nodes list / nodes stats
 - 已真实验收：入口 `219.100.37.9`，SOCKS5 出口 `219.100.37.233`；pushed DNS `10.233.254.254`；tun down 后请求失败；SIGTERM 清理 netns/veth/iptables/运行目录。
 - M1 只支持一个前台进程；M2 已加 serve/CRUD/池/TTL/健康检查/启动对账。
 
-## M2：控制面（进行中）
+## M2：控制面（已实现）
 
 - `serve` 是 axum HTTP 控制面，默认 bind `127.0.0.1:8080`。
 - 已实现：`GET /healthz`、`GET /v1/nodes`、`GET/POST /v1/tunnels`、`DELETE /v1/tunnels/{id}`。
@@ -85,7 +86,8 @@ CLI: nodes list / nodes stats
 - 已实现：`GET /metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
 - 已实现：每隧道 500 行 openvpn/agent 日志 ring；`GET /v1/tunnels/{id}/logs?limit=N` 返回最近 N 行（默认 200）。
 - 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启、metrics/logs 查询、8 隧道并发。
-- 待做：EWMA 节点评分、控制面认证。
+- 已实现：进程内 EWMA 成功率评分，健康探测成功/失败更新；`country` 选节点和 replacement 优先最高分候选（初值 0.5，`alpha=0.3`）。
+- 已实现：可选 bearer token 控制面认证，详见 M3 和 API 章节。
 
 ## 拓扑（M1/M2/M3 已实现）
 
@@ -124,7 +126,7 @@ flowchart LR
 
 M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在；RFC1929 在建链前完成。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警与多实例（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警、多实例与 API 认证（已实现）
 
 ### UDP ASSOCIATE
 
@@ -142,9 +144,19 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - agent 只提供/接受 method `0x02`；客户端未提供用户名密码方法时返回 `0xFF`，密码错误返回 RFC1929 `[1,1]`，不回退无认证。
 - 用户名和密码做常量时间比较，错误日志不包含凭据。
 - `serve` 启动时加载 credential，并把同一文件路径传给新 agent；健康探测也先完成 RFC1929，避免启用认证后误判节点不健康。
-- HTTP API 仍未认证；只 bind `127.0.0.1`。
+- HTTP API 使用独立的可选 bearer token 认证；默认仍只 bind `127.0.0.1`。
 
 已实测：无认证客户端被拒绝、错误密码返回 `[1,1]`、正确密码完成 TCP CONNECT 和 UDP DNS、`/metrics` 探测 2 次失败 0 次。
+
+### API 认证
+
+- `serve --api-token-file PATH`（或 `VPNGATE_SOCKS_API_TOKEN_FILE`）读取单行 token；未设置时行为不变。空文件/超过 1024 字节启动失败。
+- 中间件保护所有 `/v1/*` 路径，唯一例外是 `/v1/pac`；`/healthz`、`/metrics`、`/dashboard` 和 `/` 始终公开。
+- 客户端发送 `Authorization: Bearer <token>`；缺失/错误返回 401 JSON `{"error":"missing or invalid API token"}` 和 `WWW-Authenticate: Bearer`。
+- token 比较使用常量时间实现；token 只在启动时加载，轮换需重启。
+- systemd 服务用户读取 `root:vpngate-socks 0640` 文件；手动 root 前台可用 `0600`。API token 与 SOCKS5 RFC1929 credentials 独立。
+- dashboard 在 401 时弹窗索取 token，存 `sessionStorage`（不落盘），顶部 `Token` 按钮可替换/清除。
+- 已实测：无 token 401、带 token 200/创建/删除/日志成功；`/healthz`/`/metrics`/`/dashboard` 200；`/v1/pac` 未配置时 409（未被 401 拦截）；带 token 面板加载隧道和告警。
 
 ### PAC
 
@@ -166,18 +178,19 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 ### 指标面板
 
 - `GET /dashboard` 返回 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
-- 页面无 CDN/外部 JS/CSS；每 5 秒并行拉取 `/v1/tunnels` 和 `/metrics`，解析 Prometheus 文本并更新卡片与隧道表。
+- 页面无 CDN/外部 JS/CSS；每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，解析 Prometheus 文本并更新卡片与隧道表。
 - 展示 running/starting/stopping、黑名单、created/deleted/evicted/expired/replacements/probes/failures，以及端口、TTL、最后探测/使用和最近错误。
-- 面板只读、无认证；依赖控制面默认 bind `127.0.0.1`。浏览器实测无 console error。
+- 面板只读；HTML 公开，数据请求受可选 API token 保护；401 时弹窗，token 存 `sessionStorage`，`Token` 按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 加载。
 
 ### 告警与出口 IP
 
 - 内存 ring 保存最近 200 条告警，`GET /v1/alerts?limit=N` 返回 JSON；`/metrics` 增加 `vpngate_socks_alerts_total`。
-- 事件：`health_failures`（连续 2 次）、`node_replaced`、`replacement_exhausted`/`replacement_limit`、`node_start_failed`、`capacity_eviction`/`capacity_blocked`、`prewarm_exhausted`、`exit_ip_changed`。
+- 事件：`health_failures`（连续 2 次）、`node_replaced`、`replacement_exhausted`/`replacement_limit`、`node_start_failed`、`capacity_eviction`/`capacity_blocked`、`prewarm_exhausted`、`exit_ip_changed`、`exit_ip_mismatch`。
 - 健康探测优先 CONNECT `api.ipify.org:80` 并发 HTTP GET，解析出口 IP；失败时回退到 443 CONNECT 健康检查且本次不产生 exit IP。
-- 出口 IP 首次成功只记录；后续成功探测不同则告警。换节点时清空，避免旧出口误报。
+- 首次观测到出口 IP 且与节点 IP 不同 → `exit_ip_mismatch`（warning，提示节点侧 NAT），不判失败；后续成功探测变化 → `exit_ip_changed`。换节点时清空，避免旧出口误报。
+- 每次探测成功/失败更新 `NodeScores` 的 EWMA（`alpha=0.3`，初值 0.5）；`country` 选节点和 replacement 使用该分数。仅进程内，重启丢失。
 - 告警消息在入 ring 前截断到 800 字符，日志同样使用截断后的消息。
-- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、面板显示告警；53 个测试。
+- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；55 个测试。
 
 ### 多实例隔离
 
@@ -186,7 +199,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 默认实例 `default` 运行目录仍为 `/run/vpngate-socks/t/<slot>`；其他实例为 `/run/vpngate-socks/instances/<name>/t/<slot>`。
 - 启动对账只扫描本实例的 slot 区间/运行目录，进程 cmdline 必须匹配本实例运行目录；因此一个实例重启不会杀另一个实例的 netns/进程。
 - API、dashboard、PAC 和指标各自属于实例自己的 HTTP 监听端口；tunnel ID 为全局 `t<slot>`。
-- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；53 个测试。
+- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；55 个测试。
 
 ## 地址与端口规划
 
@@ -242,7 +255,7 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 
 ## 组件
 
-### `vpngate-socks serve`（M2，进行中）
+### `vpngate-socks serve`（M2/M3，已实现）
 
 - axum HTTP API，默认 bind `127.0.0.1:8080`。
 - 内存 manager：`starting` / `running` / `stopping`，最多 8 个隧道。
@@ -260,7 +273,7 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
 - 观测：`/metrics` 是手写 Prometheus 文本（无额外依赖）；每隧道日志由 250ms 轮询 openvpn/agent 文件写入 500 行 ring，API 按 `limit` 取尾部。
 - 已验收：8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测全部成功；DELETE 后全部清理。
-- 待做：EWMA、控制面认证。
+- 已实现：EWMA 成功率评分、可选 bearer token 控制面认证。
 
 已实现 API：
 
@@ -278,7 +291,7 @@ DELETE /v1/tunnels/{id}
 GET    /v1/tunnels/{id}/logs?limit=200
 ```
 
-`ttl_sec` 默认 3600，范围 1..86400；到期由后台 reaper 停止并清理。未知字段会被拒绝。
+`ttl_sec` 默认 3600，范围 1..86400；到期由后台 reaper 停止并清理。未知字段会被拒绝。配置 `--api-token-file` 后，除 `/v1/pac` 外的 `/v1/*` 需要 `Authorization: Bearer <token>`；`/healthz`、`/metrics`、`/dashboard`、`/` 保持公开。
 
 ### `vpngate-socks agent`（M1，已实现）
 
@@ -288,7 +301,7 @@ GET    /v1/tunnels/{id}/logs?limit=200
 - 域名用 hickory-resolver，显式 nameserver，查询从 ns 走 tun；优先 IPv4。
 - UDP 关联解析 `FRAG=0` 的 SOCKS5 UDP 头，目标 socket 绑 `0.0.0.0:0`，按源地址封装响应。
 - 通过 `/run/vpngate-socks/t/N/agent.sock` 上报活跃连接数和最后错误。
-- 不校验客户端来源；RFC1929 是可选认证，HTTP API 认证仍待做。
+- 不校验客户端来源；RFC1929 是可选认证；HTTP API 使用独立的可选 bearer token。
 
 ### relay（M1，已实现）
 
@@ -354,16 +367,14 @@ ISRG Root X1。按这个 profile，OpenVPN 2.6+ 可直接连接（实测 2.7.0�
 pin 版本并做 smoke test。多数节点是 TCP（采样中 90+/97），TCP-over-TCP 在
 丢包下性能会塌，批量流量优先 UDP 节点。
 
-## 节点选择与健康（M2：部分实现）
+## 节点选择与健康（M2：已实现）
 
-M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、连续失败自动换节点和 10 分钟黑名单；EWMA/更复杂评分待做。M1 由用户手动选节点。
+M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、连续失败自动换节点、10 分钟黑名单，以及进程内 EWMA 成功率评分。M1 由用户手动选节点。
 
 - 缓存 API 的 `Score`、`Ping`、`Speed`、`NumVpnSessions`、`Uptime`。
 - 过滤：国家、协议、端口 443、最低 Speed、最高 Ping、失败黑名单。
-- 排序：API 指标 + 历史成功率 EWMA + 握手耗时。
-- `Speed` 单位未明确，只做相对排序。
-- 探测：通过该隧道的 SOCKS5 访问 `http://api.ipify.org`（443 CONNECT fallback），
-  记录出口 IP 和延迟；出口 IP 变化告警，出口 IP != 节点 IP 视为可能的节点 NAT，不作为失败。
+- 排序：先用 API `Score` 取前 100 个候选，再按进程内 EWMA 成功率选择最高分；未观测节点初值 0.5，成功/失败按 `alpha=0.3` 更新。`Speed` 单位未明确，只做相对排序；历史评分不持久化。
+- 探测：通过该隧道的 SOCKS5 访问 `http://api.ipify.org`（443 CONNECT fallback），记录出口 IP 和延迟；首次出口 IP != 节点 IP 发 `exit_ip_mismatch`，后续变化发 `exit_ip_changed`；出口 IP 不等于节点 IP 视为可能的节点 NAT，不作为失败。
 - 连续 2 次失败 → 黑名单 TTL + 换节点。
 - 预热可选；未预热的节点首个请求仍承担握手延迟。
 
@@ -386,14 +397,14 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 ## 限制
 
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
-- 支持 SOCKS5 CONNECT（TCP）、IPv4 UDP ASSOCIATE 和可选 RFC1929；HTTP API 无认证。
+- 支持 SOCKS5 CONNECT（TCP）、IPv4 UDP ASSOCIATE 和可选 RFC1929；HTTP API 可选 bearer token。
 - UDP 不支持 `FRAG!=0`、IPv6 目标；每个隧道同一时间一个 UDP association。
 - PAC 只支持 SOCKS5 代理串，不支持在 PAC 中携带 RFC1929 凭据；因此启用认证时 PAC 端点禁用。
 - 预热是 best-effort，不保证每个国家都有可用节点；失败原因写入日志，可通过 API 重试。
 - 预热只在启动时执行，不覆盖后续新增国家；未预热节点首次连接延迟高。
-- 面板无认证且只读；与 API 一样依赖 loopback bind。
+- 面板 HTML 公开且只读，数据请求受可选 API token 保护；与 API 一样依赖 loopback bind。
 - 面板每 5 秒轮询，Prometheus 解析失败时状态计数回退到隧道 JSON。
-- 告警只在内存中，进程重启后丢失；没有 webhook/持久化，API 与面板均无认证。
+- 告警只在内存中，进程重启后丢失；没有 webhook/持久化。API 可选 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开。
 - 8 并发已实测；启动对账只覆盖本实例 slot/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。
 - systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。

@@ -8,8 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderValue, StatusCode, header::CACHE_CONTROL, header::CONTENT_TYPE};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{
+    HeaderValue, StatusCode, header::AUTHORIZATION, header::CACHE_CONTROL, header::CONTENT_TYPE,
+    header::WWW_AUTHENTICATE,
+};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -40,6 +44,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_FAILURE_THRESHOLD: u32 = 2;
 const MAX_REPLACEMENTS: u32 = 3;
 const PREWARM_ATTEMPTS: u32 = 3;
+const EWMA_ALPHA: f64 = 0.3;
+const INITIAL_NODE_SCORE: f64 = 0.5;
 const BLACKLIST_TTL_SECS: i64 = 600;
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
@@ -56,6 +62,7 @@ pub async fn run(
     prewarm_countries: Vec<String>,
     instance_name: String,
     slot_base: u8,
+    api_token_file: Option<PathBuf>,
 ) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
@@ -78,6 +85,7 @@ pub async fn run(
         .transpose()
         .context("load PAC rules")?
         .map(Arc::new);
+    let api_token = api_token_file.as_deref().map(load_api_token).transpose()?;
 
     match netns::reconcile_stale(&instance) {
         Ok(0) => {}
@@ -100,8 +108,12 @@ pub async fn run(
         auth_file,
         credentials,
         pac,
+        api_token,
     };
-    let app = router(state.clone());
+    let app = router(state.clone()).layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_api_token,
+    ));
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind HTTP listener on {listen}"))?;
@@ -124,6 +136,63 @@ pub async fn run(
     manager.shutdown_all().await;
     server_result.context("run HTTP server")?;
     Ok(())
+}
+
+fn load_api_token(path: &Path) -> Result<Arc<str>> {
+    let token = std::fs::read_to_string(path)
+        .with_context(|| format!("read API token file {}", path.display()))?;
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("API token file {} is empty", path.display());
+    }
+    if token.len() > 1024 {
+        bail!("API token file {} is too large", path.display());
+    }
+    Ok(Arc::from(token))
+}
+
+async fn require_api_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+    let Some(token) = state.api_token.as_deref() else {
+        return next.run(request).await;
+    };
+    if !path.starts_with("/v1/") || path == "/v1/pac" {
+        return next.run(request).await;
+    }
+    let authorized = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), token.as_bytes()));
+    if authorized {
+        next.run(request).await
+    } else {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "missing or invalid API token"})),
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        response
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
 }
 
 fn select_prewarm_countries(
@@ -190,6 +259,7 @@ struct AppState {
     auth_file: Option<PathBuf>,
     credentials: Option<Arc<Credentials>>,
     pac: Option<Arc<PacConfig>>,
+    api_token: Option<Arc<str>>,
 }
 
 async fn root() -> Redirect {
@@ -323,10 +393,11 @@ async fn create_tunnel_locked(
 
     let active = state.manager.active_node_ids();
     let blacklist = state.manager.blacklist_snapshot();
+    let scores = state.manager.node_scores();
     let db_path = state.manager.db_path.clone();
     let request_for_db = request.clone();
     let node = tokio::task::spawn_blocking(move || {
-        load_node(&db_path, &request_for_db, &active, &blacklist)
+        load_node(&db_path, &request_for_db, &active, &blacklist, &scores)
     })
     .await
     .map_err(ApiError::join)?
@@ -513,6 +584,7 @@ fn load_node(
     request: &CreateTunnelRequest,
     active: &HashSet<String>,
     blacklist: &HashSet<String>,
+    scores: &HashMap<String, f64>,
 ) -> Result<Node> {
     let db = Db::open(db_path)?;
 
@@ -529,13 +601,26 @@ fn load_node(
             country: Some(country.clone()),
             proto: request.proto.clone(),
             sort: SortBy::Score,
-            limit: Some(50),
+            limit: Some(100),
             ..NodeFilter::default()
         };
-        db.list(&filter)?
-            .into_iter()
-            .map(|row| row.meta.id)
-            .find(|id| !active.contains(id) && !blacklist.contains(id))
+        let mut best: Option<(String, f64)> = None;
+        for row in db.list(&filter)? {
+            if active.contains(&row.meta.id) || blacklist.contains(&row.meta.id) {
+                continue;
+            }
+            let score = scores
+                .get(&row.meta.id)
+                .copied()
+                .unwrap_or(INITIAL_NODE_SCORE);
+            if best
+                .as_ref()
+                .is_none_or(|(_, best_score)| score > *best_score)
+            {
+                best = Some((row.meta.id, score));
+            }
+        }
+        best.map(|(id, _)| id)
             .ok_or_else(|| anyhow!("no available node for country {country}"))?
     } else {
         bail!("node_id or country is required");
@@ -550,6 +635,7 @@ struct Manager {
     max_tunnels: usize,
     instance: Instance,
     metrics: Metrics,
+    scores: NodeScores,
     alerts: AlertStore,
     state: Mutex<ManagerState>,
 }
@@ -563,6 +649,41 @@ struct Metrics {
     replacements: AtomicU64,
     probes: AtomicU64,
     probe_failures: AtomicU64,
+}
+
+#[derive(Default)]
+struct NodeScores {
+    scores: Mutex<HashMap<String, f64>>,
+}
+
+impl NodeScores {
+    #[cfg(test)]
+    fn score(&self, node_id: &str) -> f64 {
+        self.lock()
+            .get(node_id)
+            .copied()
+            .unwrap_or(INITIAL_NODE_SCORE)
+    }
+
+    fn note(&self, node_id: &str, success: bool) {
+        let mut scores = self.lock();
+        let previous = scores.get(node_id).copied().unwrap_or(INITIAL_NODE_SCORE);
+        let sample = if success { 1.0 } else { 0.0 };
+        scores.insert(
+            node_id.to_owned(),
+            EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * previous,
+        );
+    }
+
+    fn snapshot(&self) -> HashMap<String, f64> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, f64>> {
+        self.scores
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 struct ManagerState {
@@ -677,6 +798,7 @@ impl Manager {
             max_tunnels,
             instance,
             metrics: Metrics::default(),
+            scores: NodeScores::default(),
             alerts: AlertStore::new(),
             state: Mutex::new(ManagerState {
                 tunnels: HashMap::new(),
@@ -876,15 +998,24 @@ impl Manager {
         }
 
         let mut exit_change = None;
+        let mut exit_mismatch = None;
         let mut health_alert = None;
+        let mut probed_node = None;
         {
             let mut state = self.lock();
             if let Some(record) = state.tunnels.get_mut(id) {
+                let node_id = record.node_id.clone();
+                let node_ip = record.node_ip.clone();
+                probed_node = Some(node_id.clone());
                 if let Some(exit_ip) = exit_ip {
+                    let first_observation = record.exit_ip.is_none();
+                    if first_observation && exit_ip != node_ip {
+                        exit_mismatch = Some((node_id.clone(), exit_ip.clone(), node_ip));
+                    }
                     if let Some(previous) = &record.exit_ip {
                         if previous != &exit_ip {
                             exit_change =
-                                Some((record.node_id.clone(), previous.clone(), exit_ip.clone()));
+                                Some((node_id.clone(), previous.clone(), exit_ip.clone()));
                         }
                     }
                     record.exit_ip = Some(exit_ip);
@@ -898,11 +1029,25 @@ impl Manager {
                 let message = error.clone().unwrap_or_else(|| "probe failed".to_owned());
                 record.last_error = error;
                 if !ok && record.health_failures == HEALTH_FAILURE_THRESHOLD {
-                    health_alert = Some((record.node_id.clone(), message));
+                    health_alert = Some((node_id, message));
                 }
             }
         }
 
+        if let Some(node) = probed_node {
+            self.note_node_score(&node, ok);
+        }
+        if let Some((node, observed, expected)) = exit_mismatch {
+            self.alert(
+                "warning",
+                "exit_ip_mismatch",
+                Some(id),
+                Some(&node),
+                format!(
+                    "observed exit IP {observed} differs from node IP {expected} (possible NAT)"
+                ),
+            );
+        }
         if let Some((node, previous, current)) = exit_change {
             self.alert(
                 "warning",
@@ -948,6 +1093,7 @@ impl Manager {
     ) -> Result<(Node, NormalizedConfig)> {
         let active = self.active_node_ids();
         let blacklist = self.blacklist_snapshot();
+        let scores = self.node_scores();
         let db_path = self.db_path.clone();
         let current = current.to_owned();
         let country = country.to_owned();
@@ -962,6 +1108,7 @@ impl Manager {
                 limit: Some(100),
                 ..NodeFilter::default()
             };
+            let mut best: Option<(String, f64)> = None;
             for row in db.list(&filter)? {
                 if row.meta.id == current
                     || active.contains(&row.meta.id)
@@ -969,11 +1116,20 @@ impl Manager {
                 {
                     continue;
                 }
-                if let Some(node) = db.get_node(&row.meta.id)? {
-                    return Ok(node);
+                let score = scores
+                    .get(&row.meta.id)
+                    .copied()
+                    .unwrap_or(INITIAL_NODE_SCORE);
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best_score)| score > *best_score)
+                {
+                    best = Some((row.meta.id, score));
                 }
             }
-            bail!("no replacement node available")
+            let (node_id, _) = best.ok_or_else(|| anyhow!("no replacement node available"))?;
+            db.get_node(&node_id)?
+                .ok_or_else(|| anyhow!("replacement node {node_id} disappeared"))
         })
         .await??;
 
@@ -1037,6 +1193,14 @@ impl Manager {
 
     fn has_capacity(&self) -> bool {
         self.lock().tunnels.len() < self.max_tunnels
+    }
+
+    fn node_scores(&self) -> HashMap<String, f64> {
+        self.scores.snapshot()
+    }
+
+    fn note_node_score(&self, node_id: &str, success: bool) {
+        self.scores.note(node_id, success);
     }
 
     fn alert(
@@ -1367,6 +1531,7 @@ async fn supervise(
             }
             Err(error) => {
                 if initial {
+                    manager.note_node_score(&node.meta.id, false);
                     manager.alert(
                         "warning",
                         "node_start_failed",
@@ -1789,6 +1954,24 @@ mod tests {
         );
         assert!(choose_slot(Some(1), &used_ns, &used_records, &Instance::default()).is_err());
         assert!(choose_slot(Some(0), &used_ns, &used_records, &Instance::default()).is_err());
+    }
+
+    #[test]
+    fn compares_api_tokens_without_early_exit() {
+        assert!(constant_time_eq(b"token-123", b"token-123"));
+        assert!(!constant_time_eq(b"token-123", b"token-124"));
+        assert!(!constant_time_eq(b"token", b"token-123"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn ewma_moves_toward_probe_outcomes() {
+        let scores = NodeScores::default();
+        assert_eq!(scores.score("node"), INITIAL_NODE_SCORE);
+        scores.note("node", true);
+        assert!((scores.score("node") - 0.65).abs() < 1e-9);
+        scores.note("node", false);
+        assert!((scores.score("node") - 0.455).abs() < 1e-9);
     }
 
     #[test]

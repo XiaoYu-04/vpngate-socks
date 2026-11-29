@@ -107,11 +107,11 @@ M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目�
 - SIGTERM 后 `ip netns list`、`ip link show vg1`、per-slot iptables 规则、运行目录全部清理；
 - 宿主网络恢复正常。
 
-## M2：服务化（进行中）
+## M2：服务化（已实现）
 
-控制面 CRUD/池/TTL/健康/LRU/对账/metrics/logs/8 并发已验收；systemd 单元已提供，EWMA 和 API 认证仍是后续目标。
+控制面 CRUD/池/TTL/健康/LRU/对账/metrics/logs/8 并发已验收；systemd 单元已提供；EWMA 节点评分和可选 API bearer token 认证已实现（API 认证属 M3）。
 
-### 控制面（已实现部分）
+### 控制面（已实现）
 
 ```bash
 DB=/var/lib/vpngate-socks/vpngate.db
@@ -127,7 +127,8 @@ curl -sS http://127.0.0.1:8080/v1/tunnels
 curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 ```
 
-- `serve` 默认只 bind `127.0.0.1:8080`；手动前台创建隧道需要 root，systemd 单元用专用用户 + caps；`/healthz`、`/v1/nodes` 不需要。
+- `serve` 默认只 bind `127.0.0.1:8080`；手动前台创建隧道需要 root，systemd 单元用专用用户 + caps；`/healthz`、`/v1/nodes` 不需要 root。
+- 可选 `--api-token-file PATH`（`VPNGATE_SOCKS_API_TOKEN_FILE`）：启用后除 `/v1/pac` 外的 `/v1/*` 需要 `Authorization: Bearer <token>`，否则返回 401 + `WWW-Authenticate: Bearer`；`/healthz`、`/metrics`、`/dashboard`、`/` 和 `/v1/pac` 保持公开。token 只在启动时读取，轮换需重启。
 - 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
 - `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（默认 3600，1..86400）。
 - 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80`（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
@@ -175,7 +176,22 @@ curl -sS http://127.0.0.1:8080/healthz
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`LimitNOFILE=65536`。
 - `KillMode=mixed`：systemd 只向主进程发 SIGTERM，服务并行停止所有隧道；`TimeoutStopSec=45`。
 - `Restart=on-failure`、`RestartSec=2`。
-- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`、`VPNGATE_SOCKS_PAC_FILE`、`VPNGATE_SOCKS_PREWARM`/`VPNGATE_SOCKS_PREWARM_COUNTRIES`、`VPNGATE_SOCKS_INSTANCE`/`VPNGATE_SOCKS_SLOT_BASE`。
+- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`、`VPNGATE_SOCKS_PAC_FILE`、`VPNGATE_SOCKS_API_TOKEN_FILE`、`VPNGATE_SOCKS_PREWARM`/`VPNGATE_SOCKS_PREWARM_COUNTRIES`、`VPNGATE_SOCKS_INSTANCE`/`VPNGATE_SOCKS_SLOT_BASE`。
+- API token 文件必须可被服务用户读取：手动前台可用 root-only `0600`；systemd 用 `root:vpngate-socks`、`0640`。文件只含一行 token，最大 1024 字节；空文件启动失败。
+
+```bash
+sudo install -d -m 0750 /etc/vpngate-socks
+sudo sh -c 'openssl rand -hex 32 > /etc/vpngate-socks/api.token'
+sudo chown root:vpngate-socks /etc/vpngate-socks/api.token
+sudo chmod 0640 /etc/vpngate-socks/api.token
+# service.env:
+# VPNGATE_SOCKS_API_TOKEN_FILE=/etc/vpngate-socks/api.token
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/v1/tunnels          # 401
+curl -sS -H "Authorization: Bearer $(sudo cat /etc/vpngate-socks/api.token)" \
+  http://127.0.0.1:8080/v1/tunnels                                                  # 200
+```
+
+未启用 token 时行为不变；即使启用，也不要把 API 暴露到公网，token 不是 TLS。
 
 验证：
 
@@ -206,7 +222,7 @@ curl -sS --proxy-user alice:s3cret --socks5-hostname 127.0.0.1:20001 \
 # 无认证客户端返回 "No authentication method was acceptable."
 ```
 
-凭证文件是单行 `username:password`，密码可含冒号，用户名/密码各 1..255 字节；启用后 agent 只接受 method `0x02`，健康探测也会带认证。HTTP API 仍无认证。
+凭证文件是单行 `username:password`，密码可含冒号，用户名/密码各 1..255 字节；启用后 agent 只接受 method `0x02`，健康探测也会带认证。HTTP API 是独立的可选 bearer token 认证，与 SOCKS5 credentials 无关。
 
 说明：
 
@@ -277,7 +293,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警与多实例（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警、多实例与 API 认证（已实现）
 
 客户端流程：
 
@@ -298,7 +314,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - 通过 `--auth-file PATH` 或 `VPNGATE_SOCKS_AUTH_FILE=/path` 启用；文件单行 `username:password`，权限建议 `0600`/`0640`。
 - agent 选择 method `0x02`，校验用户名和密码；失败返回 `[1,1]`，不提供服务。
 - `serve` 启动时校验文件，并把同一路径传给每个 agent；健康探测会先认证，避免认证启用后误判不健康。
-- `tunnel up` 和 `serve` 都支持；HTTP API 仍无认证。
+- `tunnel up` 和 `serve` 都支持；HTTP API 使用独立的可选 `--api-token-file` 认证。
 
 ### PAC
 
@@ -326,9 +342,10 @@ systemd 可在 `/etc/vpngate-socks/service.env` 同时配置：
 ```bash
 VPNGATE_SOCKS_AUTH_FILE=/etc/vpngate-socks/socks.auth
 VPNGATE_SOCKS_PAC_FILE=/etc/vpngate-socks/pac.json
+VPNGATE_SOCKS_API_TOKEN_FILE=/etc/vpngate-socks/api.token
 ```
 
-注意：同时启用认证时 PAC 会返回 409；需要 PAC 时不要设置 auth file。
+注意：同时启用 SOCKS5 认证时 PAC 会返回 409；需要 PAC 时不要设置 auth file。API token 与 PAC 独立，配置 token 后 `/v1/pac` 仍公开。
 
 ### 节点预热
 
@@ -364,8 +381,9 @@ sudo ./target/release/vpngate-socks serve --instance b --slot-base 3 \
 ### 告警
 
 - `GET /v1/alerts?limit=N` 返回最近 200 条内存告警；`/metrics` 暴露 `vpngate_socks_alerts_total`。
-- 事件包括 `health_failures`、`node_replaced`、`replacement_exhausted`/`replacement_limit`、`node_start_failed`、`capacity_eviction`/`capacity_blocked`、`prewarm_exhausted`、`exit_ip_changed`。
-- 健康探测经 `api.ipify.org:80` 读取出口 IP；首次记录不告警，后续变化告警。443 CONNECT 作为 HTTP 失败时的健康回退。
+- 事件包括 `health_failures`、`node_replaced`、`replacement_exhausted`/`replacement_limit`、`node_start_failed`、`capacity_eviction`/`capacity_blocked`、`prewarm_exhausted`、`exit_ip_changed`、`exit_ip_mismatch`。
+- 健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测时若出口 IP 与节点 IP 不同，发 `exit_ip_mismatch`（warning，提示节点侧 NAT），不判失败；后续变化发 `exit_ip_changed`。443 CONNECT 作为 HTTP 失败时的健康回退。
+- 探测成功/失败同时更新进程内 EWMA 成功率（`alpha=0.3`，初值 `0.5`），供 `country` 选节点和 replacement 排序使用；重启后丢失。
 - 告警只在内存 ring，重启丢失；无 webhook/持久化。`/dashboard` 显示最近 8 条。
 
 ### 指标面板
@@ -379,7 +397,7 @@ http://127.0.0.1:8080/dashboard
 - `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
 - 每 5 秒拉取 `/v1/tunnels` 和 `/metrics`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/探测计数。
 - 隧道表显示节点、国家、SOCKS5/直连端口、TTL、健康失败、最后探测/使用和最近错误。
-- 只读、无认证；依赖 API 只 bind loopback。浏览器控制台已实测无 JS 错误。
+- 页面只读；HTML 本身公开，数据请求受可选 API token 保护。收到 401 时弹窗索取 token，保存在 `sessionStorage`；顶部 `Token` 按钮可替换/清除。依赖 API 只 bind loopback；浏览器已实测带 token 加载和告警显示。
 
 限制：
 
@@ -398,7 +416,9 @@ M3 已验收：
 - PAC：无活动隧道时规则 fail-closed；创建 t1/t2 后动态返回 20001/20002；auth+PAC 返回 409。
 - 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
 - 面板：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；无 JS/console 错误。
-- 告警：`/v1/alerts` 记录 capacity eviction 和 node_start_failed；健康探测写入 `exit_ip`，面板显示最近告警。
+- 告警：`/v1/alerts` 记录 capacity eviction 和 node_start_failed；健康探测写入 `exit_ip`；节点 IP `219.100.37.88`、出口 `219.100.37.238` 触发 `exit_ip_mismatch`，面板显示最近告警。
+- EWMA：`serve::tests::ewma_moves_toward_probe_outcomes` 验证成功/失败更新；进程内评分用于 `country` 候选和 replacement。
+- API 认证：未配置 token 时 `/v1/tunnels` 200；配置后无 token 401（JSON + `WWW-Authenticate: Bearer`），带 token 200/创建/删除/日志成功；`/healthz`、`/metrics`、`/dashboard` 保持 200；`/v1/pac` 未配置 PAC 时返回 409 而非 401，证明认证豁免；面板从 `sessionStorage` 读取 token 后加载隧道和告警。
 - 多实例：a/slot 1 与 b/slot 9 同时运行，`vg1`/`vg9`、`20001`/`20009`、独立运行目录；SIGKILL a 重启只清理 vg1，b 的隧道和出口仍可用。
 
 ## 观测（M2 已实现）
@@ -419,7 +439,7 @@ M3 已验收：
 ## 安全清单
 
 - M1/M2/M3 relay（TCP+UDP）和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
-- SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用认证时禁用。HTTP API 和 `/dashboard` 无认证。不要暴露到 LAN/公网；需要暴露时先加 API 认证和防火墙。
+- SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用 SOCKS5 认证时禁用。HTTP API 可启用 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开；未启用 token 时不要暴露到 LAN/公网。token 不是 TLS，公网暴露仍需反向代理或防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - 只给服务 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`，不要给完整 root；配置/密钥文件 `0600`。

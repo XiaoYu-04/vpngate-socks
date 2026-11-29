@@ -88,6 +88,10 @@ pub enum Command {
             value_name = "N"
         )]
         slot_base: u8,
+
+        /// Optional bearer token file for /v1 API authentication
+        #[arg(long, env = "VPNGATE_SOCKS_API_TOKEN_FILE", value_name = "PATH")]
+        api_token_file: Option<PathBuf>,
     },
 
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint

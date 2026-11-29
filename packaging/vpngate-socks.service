@@ -15,6 +15,7 @@ Environment=VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db
 Environment=XTABLES_LOCKFILE=/run/vpngate-socks/xtables.lock
 # Optional: VPNGATE_SOCKS_AUTH_FILE=/etc/vpngate-socks/socks.auth
 # Optional: VPNGATE_SOCKS_PAC_FILE=/etc/vpngate-socks/pac.json
+# Optional: VPNGATE_SOCKS_API_TOKEN_FILE=/etc/vpngate-socks/api.token
 # Optional: VPNGATE_SOCKS_PREWARM=2
 # Optional: VPNGATE_SOCKS_PREWARM_COUNTRIES=JP,US
 EnvironmentFile=-/etc/vpngate-socks/service.env

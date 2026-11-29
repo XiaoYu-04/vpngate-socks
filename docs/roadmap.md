@@ -50,7 +50,7 @@ M1 未做（移入 M2）：
 - 启动对账/孤儿清理：M2 已实现。
 - TTL/LRU、健康检查、systemd、metrics/logs、8 并发：M2 已实现。
 
-## M2：控制面（进行中）
+## M2：控制面（已实现）
 
 目标：常驻 `serve`、最多 8 个隧道、健康检查、systemd、metrics/logs。
 
@@ -72,12 +72,9 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 53 个测试；`cargo fmt --check`、严格 clippy
-
-待做：
-
-- [ ] 更复杂的节点评分/EWMA、出口 IP 与节点 IP 不一致告警
-- [ ] 控制面 API 认证（v1 仍只 bind loopback，无认证）
+- [x] 55 个测试；`cargo fmt --check`、严格 clippy
+- [x] EWMA 成功率评分（进程内，探测成功/失败更新）与 `exit_ip_mismatch` 告警
+- [x] 可选控制面 bearer token 认证（`--api-token-file`）
 
 M2 当前验收：
 
@@ -92,15 +89,17 @@ M2 当前验收：
 9. 已验收：`/metrics` 计数和 `/v1/tunnels/{id}/logs` 尾部日志。
 10. 已验收：8 个隧道并发 running、8 个 SOCKS5 并发出口、42 次探测 0 失败、DELETE 全清理。
 
-## M3：增强（进行中）
+## M3：增强（已实现）
 
 - [x] SOCKS5 UDP ASSOCIATE（IPv4）：agent 在 ns 内 bind UDP，host relay 同端口转发，按 SOCKS5 UDP 头转发；已实测 DNS
 - [x] RFC1929 用户名/密码认证：credentials 文件、method 0x02、TCP/UDP/健康探测共用；已实测
 - [x] PAC：JSON 域名后缀 → tunnel id，`GET /v1/pac` 动态生成，未运行目标 fail-closed；auth 时 409
 - [x] 节点预热：启动后 top-N 国家各建一个隧道，最多 3 节点重试，不驱逐已有隧道
-- [x] 指标面板：`/dashboard` 自包含 HTML，5 秒刷新隧道与 Prometheus 计数器
-- [x] 告警：出口 IP 变化、连续失败、换节点、节点启动失败、容量和 prewarm；`/v1/alerts` + 面板
+- [x] 指标面板：`/dashboard` 自包含 HTML，5 秒刷新隧道与 Prometheus 计数器；可选 token 弹窗
+- [x] 告警：出口 IP 变化、`exit_ip_mismatch`、连续失败、换节点、节点启动失败、容量和 prewarm；`/v1/alerts` + 面板
 - [x] 多实例隔离：独立实例名、不重叠 slot 区间、运行目录和 scoped reconcile；已实测双实例
+- [x] EWMA 节点评分：探测成功/失败更新进程内分数，`country` 选择/replacement 优先高分
+- [x] 可选 API bearer token：`--api-token-file`，保护除 `/v1/pac` 外的 `/v1/*`；已实测 401/200 与面板 token
 
 ## v1 非目标
 
@@ -119,7 +118,7 @@ M2 当前验收：
 | 隔离 | 每隧道 netns + veth | 断线即无默认路由；DNS 不泄漏 |
 | 规模 | M2 起 8 个并发；M3 多实例分片 slot | M1 每次前台一个 |
 | 预热 | 启动时 top-N 国家；默认关闭 | 每个国家一个隧道，失败重试/短黑名单 |
-| 协议 | TCP CONNECT + IPv4 UDP + 可选 RFC1929 + PAC | API 认证放 M3 后续 |
-| 认证 | SOCKS5 可选 RFC1929；HTTP API 无认证 | PAC 依赖无认证 SOCKS5；仍只 bind loopback/veth |
+| 协议 | TCP CONNECT + IPv4 UDP + 可选 RFC1929 + PAC | 已实现 |
+| 认证 | SOCKS5 可选 RFC1929；HTTP API 可选 bearer token | PAC 依赖无认证 SOCKS5；token 不替代 TLS，仍只 bind loopback/veth |
 | 部署 | M1 root 前台；M2 systemd | netns 需要 caps |
 | 入口 | `127.0.0.1:2000N` relay + 直连 | relay 兼容 localhost:port |
