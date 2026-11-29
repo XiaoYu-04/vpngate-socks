@@ -10,6 +10,7 @@ use vpngate_socks::db::Db;
 use vpngate_socks::model::NodeFilter;
 use vpngate_socks::openvpn;
 use vpngate_socks::output;
+use vpngate_socks::serve;
 use vpngate_socks::socks5;
 use vpngate_socks::tunnel;
 
@@ -87,6 +88,13 @@ async fn main() -> Result<()> {
                 output::print_node(&node, &normalized);
             }
         },
+        Command::Serve {
+            listen,
+            max_tunnels,
+        } => {
+            let listen: SocketAddr = listen.parse().context("parse --listen")?;
+            serve::run(db_path.as_path(), listen, max_tunnels).await?;
+        }
         Command::Tunnel { command } => match command {
             TunnelCommand::Up {
                 node_id,

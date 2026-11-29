@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -19,6 +19,7 @@ use crate::db::Db;
 use crate::netns::{self, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
 use crate::relay::Relay;
+use crate::shutdown;
 
 const MANAGEMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const VPN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,16 +62,20 @@ pub async fn up(
         "node: {} ({}) proto {}",
         node.meta.id, node.meta.country_short, normalized.proto
     );
-    println!(
-        "socks5: {}",
-        tunnel.relay_addr.context("relay did not start")?
-    );
-    println!("direct: {}", tunnel.config.ns_addr());
+    println!("socks5: {}", tunnel.endpoint());
+    println!("direct: {}", tunnel.direct());
     println!("dns: {} ({})", tunnel.dns, tunnel.dns_source);
     println!("logs: {}", tunnel.dir.display());
     println!("press Ctrl-C to stop");
 
-    let result = tunnel.run().await;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let signal_task = tokio::spawn(async move {
+        if shutdown::wait().await.is_ok() {
+            let _ = shutdown_tx.send(());
+        }
+    });
+    let result = tunnel.run(shutdown_rx).await;
+    signal_task.abort();
     tunnel.cleanup(result.is_err()).await;
     if result.is_ok() {
         println!("tunnel down: slot {}", tunnel.config.slot);
@@ -78,7 +83,7 @@ pub async fn up(
     result
 }
 
-struct Tunnel {
+pub(crate) struct Tunnel {
     config: NetnsConfig,
     dir: PathBuf,
     openvpn_log: PathBuf,
@@ -94,7 +99,7 @@ struct Tunnel {
 }
 
 impl Tunnel {
-    async fn start(config: NetnsConfig, normalized: &NormalizedConfig) -> Result<Self> {
+    pub(crate) async fn start(config: NetnsConfig, normalized: &NormalizedConfig) -> Result<Self> {
         let dir = PathBuf::from(format!("/run/vpngate-socks/t/{}", config.slot));
         let (exit_tx, exit_rx) = mpsc::channel(4);
         let mut tunnel = Self {
@@ -220,9 +225,9 @@ impl Tunnel {
         Ok(())
     }
 
-    async fn run(&mut self) -> Result<()> {
+    pub(crate) async fn run(&mut self, shutdown: oneshot::Receiver<()>) -> Result<()> {
         tokio::select! {
-            signal = shutdown_signal() => signal,
+            _ = shutdown => Ok(()),
             event = self.exit_rx.recv() => {
                 match event {
                     Some(event) => bail!("{} exited: {:?}", event.name, event.status),
@@ -232,7 +237,20 @@ impl Tunnel {
         }
     }
 
-    async fn cleanup(&mut self, keep_logs: bool) {
+    pub(crate) fn endpoint(&self) -> SocketAddr {
+        self.relay_addr
+            .expect("relay is bound before Tunnel::start returns")
+    }
+
+    pub(crate) fn direct(&self) -> SocketAddr {
+        self.config.ns_addr()
+    }
+
+    pub(crate) fn dns(&self) -> Ipv4Addr {
+        self.dns
+    }
+
+    pub(crate) async fn cleanup(&mut self, keep_logs: bool) {
         if let Some(relay) = self.relay.take() {
             relay.abort();
             let _ = relay.await;
@@ -297,18 +315,6 @@ impl ManagedChild {
             let _ = timeout(STOP_TIMEOUT, &mut self.monitor).await;
         }
     }
-}
-
-async fn shutdown_signal() -> Result<()> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("install SIGTERM handler")?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result.context("wait for Ctrl-C")?;
-        }
-        _ = terminate.recv() => {}
-    }
-    Ok(())
 }
 
 fn kill_group(pgid: u32, signal: &str) {

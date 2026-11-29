@@ -102,6 +102,17 @@ pub fn pick_slot(requested: Option<u8>) -> Result<u8> {
     bail!("no free tunnel slot (1..=254)")
 }
 
+pub fn used_slots() -> Result<HashSet<u8>> {
+    let output = run("ip", &["netns", "list"])?;
+    Ok(output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter_map(|name| name.strip_prefix("vg"))
+        .filter_map(|slot| slot.parse::<u8>().ok())
+        .filter(|slot| (1..=254).contains(slot))
+        .collect())
+}
+
 pub fn check_relay_port(port: u16) -> Result<()> {
     if port == 0 {
         bail!("relay port must be non-zero");

@@ -35,6 +35,17 @@ pub enum Command {
         command: NodesCommand,
     },
 
+    /// Run the local HTTP control plane
+    Serve {
+        /// HTTP listen address
+        #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")]
+        listen: String,
+
+        /// Maximum concurrent tunnels (1..=8)
+        #[arg(long, default_value_t = 8, value_name = "N")]
+        max_tunnels: usize,
+    },
+
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint
     Tunnel {
         #[command(subcommand)]

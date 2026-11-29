@@ -1,0 +1,635 @@
+//! Local HTTP control plane for M2.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+use crate::db::Db;
+use crate::model::{Node, NodeFilter, NodeRow, SortBy};
+use crate::netns::{self, NetnsConfig};
+use crate::openvpn;
+use crate::shutdown;
+use crate::tunnel::Tunnel;
+
+const START_TIMEOUT: Duration = Duration::from_secs(45);
+const STOP_TIMEOUT: Duration = Duration::from_secs(25);
+
+type StopChannels = (Option<oneshot::Sender<()>>, Option<oneshot::Receiver<()>>);
+
+pub async fn run(db_path: &Path, listen: SocketAddr, max_tunnels: usize) -> Result<()> {
+    if !(1..=8).contains(&max_tunnels) {
+        bail!("max_tunnels must be between 1 and 8");
+    }
+
+    let manager = Arc::new(Manager::new(db_path.to_path_buf(), max_tunnels));
+    let app = router(manager.clone());
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("bind HTTP listener on {listen}"))?;
+    println!("serving on http://{listen}");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = shutdown::wait().await;
+        })
+        .await
+        .context("run HTTP server")?;
+
+    manager.shutdown_all().await;
+    Ok(())
+}
+
+fn router(manager: Arc<Manager>) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/v1/nodes", get(nodes))
+        .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
+        .route("/v1/tunnels/{id}", delete(delete_tunnel))
+        .with_state(AppState { manager })
+}
+
+#[derive(Clone)]
+struct AppState {
+    manager: Arc<Manager>,
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({"status": "ok"}))
+}
+
+#[derive(Debug, Deserialize)]
+struct NodesQuery {
+    country: Option<String>,
+    proto: Option<String>,
+    min_speed: Option<i64>,
+    max_ping: Option<i64>,
+    sort: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn nodes(
+    State(state): State<AppState>,
+    Query(query): Query<NodesQuery>,
+) -> Result<Json<Vec<NodeRow>>, ApiError> {
+    let sort = match query.sort.as_deref() {
+        None | Some("score") => SortBy::Score,
+        Some("ping") => SortBy::Ping,
+        Some("speed") => SortBy::Speed,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "unknown sort `{other}`; use score, ping, or speed"
+            )));
+        }
+    };
+    let limit = match query.limit {
+        None => Some(20),
+        Some(0) => None,
+        Some(value) => Some(value),
+    };
+    let filter = NodeFilter {
+        country: query.country,
+        proto: query.proto,
+        min_speed: query.min_speed,
+        max_ping: query.max_ping,
+        sort,
+        limit,
+    };
+    let db_path = state.manager.db_path.clone();
+    let rows = tokio::task::spawn_blocking(move || {
+        let db = Db::open(&db_path)?;
+        db.list(&filter)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(rows))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTunnelRequest {
+    node_id: Option<String>,
+    country: Option<String>,
+    proto: Option<String>,
+    slot: Option<u8>,
+}
+
+async fn create_tunnel(
+    State(state): State<AppState>,
+    Json(request): Json<CreateTunnelRequest>,
+) -> Result<(StatusCode, Json<TunnelDto>), ApiError> {
+    if request.node_id.is_none() && request.country.is_none() {
+        return Err(ApiError::bad_request("node_id or country is required"));
+    }
+
+    let active = state.manager.active_node_ids();
+    let db_path = state.manager.db_path.clone();
+    let request_for_db = request.clone();
+    let node = tokio::task::spawn_blocking(move || load_node(&db_path, &request_for_db, &active))
+        .await
+        .map_err(ApiError::join)?
+        .map_err(ApiError::bad_request)?;
+
+    let node_ip: Ipv4Addr = node
+        .meta
+        .ip
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("node {} is not IPv4", node.meta.id)))?;
+    let port = node
+        .config
+        .remote_port
+        .ok_or_else(|| ApiError::bad_request("node config has no remote port"))?;
+    let normalized =
+        openvpn::normalize(&node.config_b64, node_ip, port).map_err(ApiError::bad_request)?;
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (finished_tx, finished_rx) = oneshot::channel();
+    let reserved = state
+        .manager
+        .reserve(&node, node_ip, request.slot, shutdown_tx, finished_rx)?;
+
+    let config = match NetnsConfig::detect(reserved.slot, node_ip, reserved.relay_port) {
+        Ok(config) => config,
+        Err(error) => {
+            state.manager.finish(&reserved.id);
+            return Err(ApiError::internal(error));
+        }
+    };
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let manager = state.manager.clone();
+    let task_id = reserved.id.clone();
+
+    tokio::spawn(async move {
+        match Tunnel::start(config, &normalized).await {
+            Ok(mut tunnel) => {
+                let endpoint = tunnel.endpoint();
+                let dns = tunnel.dns();
+                match manager.mark_running(&task_id, endpoint, dns) {
+                    Ok(()) => {
+                        let _ = ready_tx.send(Ok(endpoint));
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                    }
+                }
+                let result = tunnel.run(shutdown_rx).await;
+                let keep_logs = result.is_err();
+                if let Err(error) = &result {
+                    tracing::warn!(tunnel = %task_id, %error, "tunnel stopped");
+                }
+                tunnel.cleanup(keep_logs).await;
+            }
+            Err(error) => {
+                let _ = ready_tx.send(Err(ApiError::internal(error)));
+            }
+        }
+        manager.finish(&task_id);
+        let _ = finished_tx.send(());
+    });
+
+    match timeout(START_TIMEOUT, ready_rx).await {
+        Ok(Ok(Ok(_endpoint))) => {
+            let dto = state
+                .manager
+                .dto(&reserved.id)
+                .ok_or_else(|| ApiError::internal("tunnel exited before response"))?;
+            Ok((StatusCode::CREATED, Json(dto)))
+        }
+        Ok(Ok(Err(error))) => Err(error),
+        Ok(Err(_)) => Err(ApiError::internal("tunnel start task dropped")),
+        Err(_) => {
+            state.manager.request_stop(&reserved.id);
+            Err(ApiError::timeout("tunnel start timed out"))
+        }
+    }
+}
+
+async fn list_tunnels(State(state): State<AppState>) -> Json<Vec<TunnelDto>> {
+    Json(state.manager.list())
+}
+
+async fn delete_tunnel(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let (shutdown, finished) = state.manager.begin_stop(&id)?;
+    if let Some(sender) = shutdown {
+        let _ = sender.send(());
+    }
+    let finished =
+        finished.ok_or_else(|| ApiError::internal("tunnel has no completion channel"))?;
+    if timeout(STOP_TIMEOUT, finished).await.is_err() {
+        return Err(ApiError::timeout("tunnel stop timed out"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn load_node(
+    db_path: &Path,
+    request: &CreateTunnelRequest,
+    active: &HashSet<String>,
+) -> Result<Node> {
+    let db = Db::open(db_path)?;
+
+    let node_id = if let Some(node_id) = &request.node_id {
+        if active.contains(node_id) {
+            bail!("node {node_id} already has an active tunnel");
+        }
+        node_id.clone()
+    } else if let Some(country) = &request.country {
+        let filter = NodeFilter {
+            country: Some(country.clone()),
+            proto: request.proto.clone(),
+            sort: SortBy::Score,
+            limit: Some(50),
+            ..NodeFilter::default()
+        };
+        db.list(&filter)?
+            .into_iter()
+            .map(|row| row.meta.id)
+            .find(|id| !active.contains(id))
+            .ok_or_else(|| anyhow!("no available node for country {country}"))?
+    } else {
+        bail!("node_id or country is required");
+    };
+
+    db.get_node(&node_id)?
+        .ok_or_else(|| anyhow!("node {node_id} not found; run `nodes fetch` first"))
+}
+
+struct Manager {
+    db_path: PathBuf,
+    max_tunnels: usize,
+    state: Mutex<ManagerState>,
+}
+
+struct ManagerState {
+    tunnels: HashMap<String, TunnelRecord>,
+}
+
+struct TunnelRecord {
+    id: String,
+    slot: u8,
+    relay_port: u16,
+    node_id: String,
+    node_ip: String,
+    country: String,
+    state: TunnelState,
+    endpoint: Option<SocketAddr>,
+    direct: SocketAddr,
+    dns: Option<Ipv4Addr>,
+    created_at: i64,
+    shutdown: Option<oneshot::Sender<()>>,
+    finished: Option<oneshot::Receiver<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelState {
+    Starting,
+    Running,
+    Stopping,
+}
+
+impl TunnelState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TunnelDto {
+    id: String,
+    state: &'static str,
+    slot: u8,
+    relay_port: u16,
+    node_id: String,
+    node_ip: String,
+    country: String,
+    socks5: Option<String>,
+    direct: Option<String>,
+    dns: Option<String>,
+    created_at: i64,
+}
+
+impl From<&TunnelRecord> for TunnelDto {
+    fn from(record: &TunnelRecord) -> Self {
+        Self {
+            id: record.id.clone(),
+            state: record.state.as_str(),
+            slot: record.slot,
+            relay_port: record.relay_port,
+            node_id: record.node_id.clone(),
+            node_ip: record.node_ip.clone(),
+            country: record.country.clone(),
+            socks5: record.endpoint.map(|endpoint| endpoint.to_string()),
+            direct: Some(record.direct.to_string()),
+            dns: record.dns.map(|dns| dns.to_string()),
+            created_at: record.created_at,
+        }
+    }
+}
+
+struct Reserved {
+    id: String,
+    slot: u8,
+    relay_port: u16,
+}
+
+impl Manager {
+    fn new(db_path: PathBuf, max_tunnels: usize) -> Self {
+        Self {
+            db_path,
+            max_tunnels,
+            state: Mutex::new(ManagerState {
+                tunnels: HashMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ManagerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reserve(
+        &self,
+        node: &Node,
+        node_ip: Ipv4Addr,
+        requested_slot: Option<u8>,
+        shutdown: oneshot::Sender<()>,
+        finished: oneshot::Receiver<()>,
+    ) -> Result<Reserved, ApiError> {
+        let mut state = self.lock();
+        if state.tunnels.len() >= self.max_tunnels {
+            return Err(ApiError::conflict(format!(
+                "maximum of {} tunnels reached",
+                self.max_tunnels
+            )));
+        }
+        if state
+            .tunnels
+            .values()
+            .any(|record| record.node_id == node.meta.id)
+        {
+            return Err(ApiError::conflict(format!(
+                "node {} already has an active tunnel",
+                node.meta.id
+            )));
+        }
+
+        let used_ns = netns::used_slots().map_err(ApiError::internal)?;
+        let used_records: HashSet<u8> = state.tunnels.values().map(|record| record.slot).collect();
+        let slot = choose_slot(requested_slot, &used_ns, &used_records)?;
+        let relay_port = 20_000 + u16::from(slot);
+        netns::check_relay_port(relay_port).map_err(ApiError::conflict)?;
+
+        let id = format!("t{slot}");
+        let direct = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, slot, 2)), 1080);
+        state.tunnels.insert(
+            id.clone(),
+            TunnelRecord {
+                id: id.clone(),
+                slot,
+                relay_port,
+                node_id: node.meta.id.clone(),
+                node_ip: node_ip.to_string(),
+                country: node.meta.country_short.clone(),
+                state: TunnelState::Starting,
+                endpoint: None,
+                direct,
+                dns: None,
+                created_at: now_unix(),
+                shutdown: Some(shutdown),
+                finished: Some(finished),
+            },
+        );
+
+        Ok(Reserved {
+            id,
+            slot,
+            relay_port,
+        })
+    }
+
+    fn mark_running(&self, id: &str, endpoint: SocketAddr, dns: Ipv4Addr) -> Result<(), ApiError> {
+        let mut state = self.lock();
+        let record = state
+            .tunnels
+            .get_mut(id)
+            .ok_or_else(|| ApiError::internal(format!("tunnel {id} record disappeared")))?;
+        record.endpoint = Some(endpoint);
+        record.dns = Some(dns);
+        if record.state == TunnelState::Stopping {
+            return Err(ApiError::conflict("tunnel was cancelled"));
+        }
+        record.state = TunnelState::Running;
+        Ok(())
+    }
+
+    fn begin_stop(&self, id: &str) -> Result<StopChannels, ApiError> {
+        let mut state = self.lock();
+        let record = state
+            .tunnels
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("tunnel {id} not found")))?;
+        if record.state == TunnelState::Stopping {
+            return Err(ApiError::conflict(format!(
+                "tunnel {id} is already stopping"
+            )));
+        }
+        record.state = TunnelState::Stopping;
+        Ok((record.shutdown.take(), record.finished.take()))
+    }
+
+    fn request_stop(&self, id: &str) {
+        let mut state = self.lock();
+        if let Some(record) = state.tunnels.get_mut(id) {
+            if record.state != TunnelState::Stopping {
+                record.state = TunnelState::Stopping;
+                if let Some(sender) = record.shutdown.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+    }
+
+    fn finish(&self, id: &str) {
+        let mut state = self.lock();
+        state.tunnels.remove(id);
+    }
+
+    fn list(&self) -> Vec<TunnelDto> {
+        let state = self.lock();
+        let mut records: Vec<&TunnelRecord> = state.tunnels.values().collect();
+        records.sort_by_key(|record| record.slot);
+        records.into_iter().map(TunnelDto::from).collect()
+    }
+
+    fn dto(&self, id: &str) -> Option<TunnelDto> {
+        let state = self.lock();
+        state.tunnels.get(id).map(TunnelDto::from)
+    }
+
+    fn active_node_ids(&self) -> HashSet<String> {
+        let state = self.lock();
+        state
+            .tunnels
+            .values()
+            .map(|record| record.node_id.clone())
+            .collect()
+    }
+
+    async fn shutdown_all(&self) {
+        let pairs = {
+            let mut state = self.lock();
+            let mut pairs = Vec::new();
+            for record in state.tunnels.values_mut() {
+                if record.state != TunnelState::Stopping {
+                    record.state = TunnelState::Stopping;
+                }
+                if let (Some(shutdown), Some(finished)) =
+                    (record.shutdown.take(), record.finished.take())
+                {
+                    pairs.push((shutdown, finished));
+                }
+            }
+            pairs
+        };
+
+        for (shutdown, finished) in pairs {
+            let _ = shutdown.send(());
+            let _ = timeout(STOP_TIMEOUT, finished).await;
+        }
+    }
+}
+
+fn choose_slot(
+    requested: Option<u8>,
+    used_ns: &HashSet<u8>,
+    used_records: &HashSet<u8>,
+) -> Result<u8, ApiError> {
+    if let Some(slot) = requested {
+        if !(1..=254).contains(&slot) {
+            return Err(ApiError::bad_request("slot must be between 1 and 254"));
+        }
+        if used_ns.contains(&slot) || used_records.contains(&slot) {
+            return Err(ApiError::conflict(format!("slot {slot} is in use")));
+        }
+        return Ok(slot);
+    }
+
+    for slot in 1..=254u16 {
+        let slot = slot as u8;
+        if !used_ns.contains(&slot) && !used_records.contains(&slot) {
+            return Ok(slot);
+        }
+    }
+    Err(ApiError::conflict("no free tunnel slot"))
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(message: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.to_string(),
+        }
+    }
+
+    fn not_found(message: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.to_string(),
+        }
+    }
+
+    fn conflict(message: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.to_string(),
+        }
+    }
+
+    fn timeout(message: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: message.to_string(),
+        }
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: error.to_string(),
+        }
+    }
+
+    fn join(error: tokio::task::JoinError) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({"error": self.message}))).into_response()
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chooses_the_first_free_slot() {
+        let used_ns = HashSet::new();
+        let used_records = HashSet::new();
+        assert_eq!(choose_slot(None, &used_ns, &used_records).unwrap(), 1);
+    }
+
+    #[test]
+    fn skips_used_slots() {
+        let used_ns = HashSet::from([1, 3]);
+        let used_records = HashSet::from([2, 4]);
+        assert_eq!(choose_slot(None, &used_ns, &used_records).unwrap(), 5);
+    }
+
+    #[test]
+    fn respects_a_requested_slot() {
+        let used_ns = HashSet::from([1]);
+        let used_records = HashSet::new();
+        assert_eq!(choose_slot(Some(7), &used_ns, &used_records).unwrap(), 7);
+        assert!(choose_slot(Some(1), &used_ns, &used_records).is_err());
+        assert!(choose_slot(Some(0), &used_ns, &used_records).is_err());
+    }
+}

@@ -1,8 +1,10 @@
-//! Data types shared by the API parser, database, and CLI.
+//! Data types shared by the API parser, database, CLI, and HTTP API.
+
+use serde::Serialize;
 
 /// The parts of an embedded OpenVPN configuration that are useful for
 /// filtering and diagnostics. The raw configuration is kept separately.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct ConfigMeta {
     pub proto: Option<String>,
     pub remote_host: Option<String>,
@@ -11,7 +13,7 @@ pub struct ConfigMeta {
 }
 
 /// Node metadata as returned by the VPN Gate API.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeMeta {
     pub id: String,
     pub hostname: String,
@@ -39,7 +41,7 @@ pub struct Node {
 }
 
 /// A node read from the cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NodeRow {
     pub meta: NodeMeta,
     pub config: ConfigMeta,

@@ -12,5 +12,7 @@ pub mod netns;
 pub mod openvpn;
 pub mod output;
 pub mod relay;
+pub mod serve;
+pub mod shutdown;
 pub mod socks5;
 pub mod tunnel;
