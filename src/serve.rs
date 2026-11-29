@@ -250,6 +250,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/nodes/fetch", post(refresh_nodes))
         .route("/v1/nodes/{id}/latency", get(node_latency))
         .route("/v1/vpngate/latency", get(vpngate_latency))
+        .route("/v1/subscription", get(subscription))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
         .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
@@ -664,6 +665,57 @@ async fn prewarm_tunnels(state: AppState, countries: Vec<String>) {
 
 async fn list_tunnels(State(state): State<AppState>) -> Json<Vec<TunnelDto>> {
     Json(state.manager.list())
+}
+
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+async fn subscription(State(state): State<AppState>) -> Response {
+    let tunnels = state.manager.list();
+    let running: Vec<_> = tunnels
+        .iter()
+        .filter(|tunnel| tunnel.state == "running" && tunnel.socks5.is_some())
+        .collect();
+    let mut body = String::from("# vpngate-socks aggregate subscription\n");
+    if running.is_empty() {
+        body.push_str("proxies: []\n");
+    } else {
+        body.push_str("proxies:\n");
+        for tunnel in running {
+            let Some(endpoint) = tunnel
+                .socks5
+                .as_deref()
+                .and_then(|value| value.parse::<SocketAddr>().ok())
+            else {
+                continue;
+            };
+            let name = format!("vpngate-{}-{}", tunnel.id, tunnel.country);
+            body.push_str(&format!("  - name: {}\n", yaml_string(&name)));
+            body.push_str("    type: socks5\n");
+            body.push_str(&format!(
+                "    server: {}\n",
+                yaml_string(&endpoint.ip().to_string())
+            ));
+            body.push_str(&format!("    port: {}\n", endpoint.port()));
+            body.push_str("    udp: true\n");
+            if let Some(credentials) = state.credentials.as_deref() {
+                let username = String::from_utf8_lossy(&credentials.username);
+                let password = String::from_utf8_lossy(&credentials.password);
+                body.push_str(&format!("    username: {}\n", yaml_string(&username)));
+                body.push_str(&format!("    password: {}\n", yaml_string(&password)));
+            }
+        }
+    }
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/yaml; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 #[derive(Debug, Deserialize)]

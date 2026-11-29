@@ -181,7 +181,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - `GET /dashboard` 返回中文 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
 - 页面无 CDN/外部 JS/CSS；每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，解析 Prometheus 文本并更新卡片与隧道表。
 - 顶部只显示 running/starting/stopping、黑名单和告警；created/deleted/evicted/expired/replacements/probes/failures 等计数保留在 `/metrics`，不占首屏。隧道表显示端口、TTL、最后探测/使用和最近错误。
-- 面板可管理：“VPN Gate 节点”面板从 `/v1/nodes` 加载缓存，支持国家/协议/排序/数量筛选，“从 VPN Gate 获取”调用 `POST /v1/nodes/fetch` 重新抓取并原子替换缓存，`API Ping` 为缓存值，“连接延迟”为服务端到节点端口的 TCP 握手耗时，“测连接”测单行，“一键测连接”并发检测当前列表并汇总结果；右上角“测 VPN Gate”测服务端到 `https://www.vpngate.net/api/iphone/` 的 HTTPS 首字节耗时（含 DNS/TCP/TLS）；“选用”填入创建表单；“新建隧道”表单按国家或节点 ID 创建（可选协议/TTL/slot），每行“删除”确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，令牌存 `sessionStorage`，“令牌”按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
+- 面板可管理：“VPN Gate 节点”面板从 `/v1/nodes` 加载缓存，支持勾选/全选和最多 8 个节点的“批量添加”（依次调用创建 API，容量不足按 LRU 淘汰），支持国家/协议/排序/数量筛选，“从 VPN Gate 获取”调用 `POST /v1/nodes/fetch` 重新抓取并原子替换缓存，`API Ping` 为缓存值，“连接延迟”为服务端到节点端口的 TCP 握手耗时，“测连接”测单行，“一键测连接”并发检测当前列表并汇总结果；右上角“测 VPN Gate”测服务端到 `https://www.vpngate.net/api/iphone/` 的 HTTPS 首字节耗时（含 DNS/TCP/TLS）；隧道面板“复制聚合订阅”调用 `GET /v1/subscription`，输出 running 隧道的 Clash SOCKS5 YAML；“选用”填入创建表单；“新建隧道”表单按国家或节点 ID 创建（可选协议/TTL/slot），每行“删除”确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，令牌存 `sessionStorage`，“令牌”按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
 
 ### 告警与出口 IP
 
@@ -291,6 +291,7 @@ GET    /v1/nodes?country=JP&proto=tcp&limit=20
 POST   /v1/nodes/fetch
 GET    /v1/nodes/{id}/latency
 GET    /v1/vpngate/latency
+GET    /v1/subscription
 GET    /v1/tunnels
 POST   /v1/tunnels        {node_id? | country?, proto?, slot?, ttl_sec?}
 DELETE /v1/tunnels/{id}
