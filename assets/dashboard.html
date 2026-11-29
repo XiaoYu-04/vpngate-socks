@@ -257,7 +257,7 @@
     <div class="panel-head">
       <div>
         <h2>VPN Gate 节点</h2>
-        <p>来自本地缓存；选择节点后填入上方创建表单。</p>
+        <p>API Ping 来自节点缓存；本地 Ping 由服务器实时 ICMP 检测。</p>
       </div>
       <span id="node-status" class="node-status">未加载</span>
     </div>
@@ -291,7 +291,7 @@
         </select>
       </div>
       <button id="node-refresh" class="primary" type="submit">刷新列表</button>
-      <button id="node-measure-all" class="primary" type="button">一键测延迟</button>
+      <button id="node-measure-all" class="primary" type="button">一键测 Ping</button>
     </form>
     <div class="table-wrap">
       <table>
@@ -302,8 +302,8 @@
             <th scope="col">协议</th>
             <th scope="col">端口</th>
             <th scope="col">API Score</th>
-            <th scope="col">Ping</th>
-            <th scope="col">本地延迟</th>
+            <th scope="col">API Ping</th>
+            <th scope="col">本地 Ping</th>
             <th scope="col">Speed（原始）</th>
             <th scope="col">会话数</th>
             <th scope="col">操作</th>
@@ -519,9 +519,9 @@ function nodeAction(id, latencyCell) {
   const measure = document.createElement("button");
   measure.type = "button";
   measure.className = "measure";
-  measure.textContent = "测延迟";
-  measure.title = `检测到 ${id} 的本地 ICMP 延迟`;
-  measure.setAttribute("aria-label", `检测节点 ${id} 的延迟`);
+  measure.textContent = "测 Ping";
+  measure.title = `检测到 ${id} 的本地 ICMP Ping`;
+  measure.setAttribute("aria-label", `检测节点 ${id} 的 Ping`);
   measure.addEventListener("click", () => measureNode(id, latencyCell, measure));
   const use = document.createElement("button");
   use.type = "button";
@@ -542,12 +542,12 @@ async function measureNode(id, cell, button) {
   let ok = false;
   try {
     const response = await authorizedFetch(`/v1/nodes/${encodeURIComponent(id)}/latency`);
-    if (!response.ok) throw new Error(await apiError(response, "检测延迟"));
+    if (!response.ok) throw new Error(await apiError(response, "检测 Ping"));
     const result = await response.json();
     if (result.latency_ms == null) throw new Error(result.error || "检测失败");
     cell.textContent = `${Number(result.latency_ms).toFixed(1)} ms`;
     cell.className = "mono";
-    cell.title = "本地 ICMP RTT";
+    cell.title = "本地 ICMP Ping";
     ok = true;
   } catch (error) {
     cell.textContent = "失败";
@@ -574,7 +574,7 @@ async function measureAllNodes() {
   status.textContent = "准备检测…";
   try {
     const probe = await authorizedFetch("/v1/nodes?limit=1");
-    if (!probe.ok) throw new Error(await apiError(probe, "检测延迟"));
+    if (!probe.ok) throw new Error(await apiError(probe, "检测 Ping"));
     status.textContent = "检测中…";
     let next = 0;
     let success = 0;
@@ -620,8 +620,8 @@ function renderNodes(nodes) {
     row.appendChild(cell(config.proto || "—", "mono"));
     row.appendChild(cell(config.remote_port ?? "—", "mono"));
     row.appendChild(cell(formatCount(meta.score), "mono", "API Score"));
-    row.appendChild(cell(`${formatCount(meta.ping)} ms`, "mono"));
-    const latency = cell("—", "mono");
+    row.appendChild(cell(`${formatCount(meta.ping)} ms`, "mono", "VPN Gate API 缓存 Ping"));
+    const latency = cell("—", "mono", "尚未检测本地 Ping");
     row.appendChild(latency);
     row.appendChild(cell(formatCount(meta.speed), "mono", "Speed 原始值"));
     row.appendChild(cell(formatCount(meta.num_vpn_sessions), "mono"));
