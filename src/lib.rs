@@ -1,4 +1,4 @@
-//! vgd — VPN Gate node catalog (M0).
+//! vpngate-socks — VPN Gate node catalog (M0).
 //!
 //! M0 fetches the VPN Gate API, parses node metadata and embedded OpenVPN
 //! configurations, and caches them in SQLite. Tunnel orchestration and SOCKS5

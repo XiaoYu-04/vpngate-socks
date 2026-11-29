@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use vgd::api;
-use vgd::cli::{Cli, Command, NodesCommand};
-use vgd::db::Db;
-use vgd::model::NodeFilter;
-use vgd::output;
+use vpngate_socks::api;
+use vpngate_socks::cli::{Cli, Command, NodesCommand};
+use vpngate_socks::db::Db;
+use vpngate_socks::model::NodeFilter;
+use vpngate_socks::output;
 
 #[tokio::main]
 async fn main() -> Result<()> {

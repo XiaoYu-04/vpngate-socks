@@ -18,7 +18,10 @@ pub async fn fetch_nodes(source: &str, timeout: Duration) -> Result<Vec<Node>> {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(concat!("vgd/", env!("CARGO_PKG_VERSION"))),
+        reqwest::header::HeaderValue::from_static(concat!(
+            "vpngate-socks/",
+            env!("CARGO_PKG_VERSION")
+        )),
     );
 
     let client = reqwest::Client::builder()

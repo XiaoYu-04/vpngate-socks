@@ -18,9 +18,9 @@ M0 验收命令：
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-vgd nodes fetch
-vgd nodes list --country JP --proto tcp --limit 5
-vgd nodes stats
+vpngate-socks nodes fetch
+vpngate-socks nodes list --country JP --proto tcp --limit 5
+vpngate-socks nodes stats
 ```
 
 ## M1：单隧道
@@ -30,11 +30,11 @@ vgd nodes stats
 任务：
 
 - [ ] `tunnel` CLI：`up <node-id> [--slot N]`、`down <slot|id>`、`list`
-- [ ] netns/veth 创建与清理；`/run/vpngate/t/<slot>/` 目录
+- [ ] netns/veth 创建与清理；`/run/vpngate-socks/t/<slot>/` 目录
 - [ ] 配置白名单归一化：`remote` 重写为节点 IP、`dev tun0`、拒绝脚本/plugin/management
 - [ ] 在 ns 内启动 openvpn；management unix socket；等待 `CONNECTED,SUCCESS`
 - [ ] 添加 `default dev tun0`；确认 ns 内没有 veth 默认路由
-- [ ] `vgd agent`：SOCKS5 greeting/CONNECT、IPv4/IPv6/domain、错误码、超时
+- [ ] `vpngate-socks agent`：SOCKS5 greeting/CONNECT、IPv4/IPv6/domain、错误码、超时
 - [ ] hickory-resolver + pushed DNS；fallback 1.1.1.1；不使用 `getaddrinfo`
 - [ ] 可选 relay `127.0.0.1:20000+slot`；直连 `10.200.N.2:1080` 保留
 - [ ] agent stats socket：活跃连接数、最后错误
@@ -55,7 +55,7 @@ vgd nodes stats
 
 任务：
 
-- [ ] `vgd serve`：axum REST，bind `127.0.0.1:8080`
+- [ ] `vpngate-socks serve`：axum REST，bind `127.0.0.1:8080`
 - [ ] `POST/GET/DELETE /v1/tunnels`；`GET /v1/nodes`
 - [ ] slot/IP/端口池；TTL + LRU；第 9 个隧道按策略拒绝/回收
 - [ ] relay 每隧道一个 listener；只 bind loopback
@@ -71,7 +71,7 @@ vgd nodes stats
 1. 同时创建 8 个隧道，端点都可访问且互不串流。
 2. 删除/过期隧道后 netns、veth、iptables 规则全部清理。
 3. 杀掉一个 openvpn，健康检查标记失败并换节点，其余隧道不受影响。
-4. `systemctl restart vgd` 后无孤儿，自动对账成功。
+4. `systemctl restart vpngate-socks` 后无孤儿，自动对账成功。
 5. 控制面 bind 仅 `127.0.0.1`。
 
 ## M3：增强

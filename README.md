@@ -1,4 +1,4 @@
-# vgd
+# vpngate-socks
 
 把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。当前处于 **M0：节点目录**。
 
@@ -27,14 +27,14 @@ sudo apt-get install -y build-essential pkg-config libssl-dev
 cargo build --release
 
 # 抓取并原子替换缓存
-./target/release/vgd nodes fetch
+./target/release/vpngate-socks nodes fetch
 
 # 过滤 + 排序
-./target/release/vgd nodes list --country JP --proto tcp --limit 10
-./target/release/vgd nodes list --proto udp --sort ping --limit 5
+./target/release/vpngate-socks nodes list --country JP --proto tcp --limit 10
+./target/release/vpngate-socks nodes list --proto udp --sort ping --limit 5
 
 # 统计
-./target/release/vgd nodes stats
+./target/release/vpngate-socks nodes stats
 ```
 
 示例输出（节点数和顺序会随时间变化）：
@@ -50,10 +50,10 @@ ID                    CC PROTO   PING        SPEED      SCORE   SESS  HOST
 219.100.37.64:443     JP tcp       22    274396112    2766597     99  public-vpn-131
 ```
 
-默认数据库是当前目录的 `vpngate.db`。用 `--db PATH` 或环境变量 `VGD_DB` 覆盖：
+默认数据库是当前目录的 `vpngate.db`。用 `--db PATH` 或环境变量 `VPNGATE_SOCKS_DB` 覆盖：
 
 ```bash
-VGD_DB=/var/lib/vgd/vpngate.db ./target/release/vgd nodes list --country KR
+VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db ./target/release/vpngate-socks nodes list --country KR
 ```
 
 ## CLI
@@ -62,11 +62,11 @@ VGD_DB=/var/lib/vgd/vpngate.db ./target/release/vgd nodes list --country KR
 
 | 选项 | 说明 |
 |---|---|
-| `--db PATH` | SQLite 路径；默认 `vpngate.db`，可用 `VGD_DB` |
+| `--db PATH` | SQLite 路径；默认 `vpngate.db`，可用 `VPNGATE_SOCKS_DB` |
 | `-h, --help` | 帮助 |
 | `-V, --version` | 版本 |
 
-### `vgd nodes fetch`
+### `vpngate-socks nodes fetch`
 
 抓取 API，解析全部节点，在一个事务里替换缓存。
 
@@ -77,7 +77,7 @@ VGD_DB=/var/lib/vgd/vpngate.db ./target/release/vgd nodes list --country KR
 
 失败时保留旧缓存；解析到 0 个节点会拒绝替换。
 
-### `vgd nodes list`
+### `vpngate-socks nodes list`
 
 | 选项 | 说明 |
 |---|---|
@@ -88,7 +88,7 @@ VGD_DB=/var/lib/vgd/vpngate.db ./target/release/vgd nodes list --country KR
 | `--sort score\|ping\|speed` | 默认 `score` 降序 |
 | `--limit N` | 默认 20；`0` 表示全部 |
 
-### `vgd nodes stats`
+### `vpngate-socks nodes stats`
 
 显示总数、最近一次抓取、按国家/协议分布。
 

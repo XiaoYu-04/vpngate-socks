@@ -26,9 +26,9 @@ v1 非目标：
 |---|---|---|
 | 隧道实现 | 系统 `openvpn` 2.6 子进程 | VPN Gate 只提供 OpenVPN/L2TP/SSTP；Rust 无成熟 OpenVPN 客户端 |
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
-| 数据面 | `vgd agent`，SOCKS5 CONNECT | 每 ns 一个进程，控制 DNS/错误/指标 |
+| 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay | 兼容只认 `localhost:port` 的工具；直连地址保留 |
-| 控制面 | `vgd serve`，axum + SQLite | 单二进制；REST/CLI |
+| 控制面 | `vpngate-socks serve`，axum + SQLite | 单二进制；REST/CLI |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED`/字节数是权威信号，不抓日志 |
 | 部署 | Linux + systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
@@ -70,10 +70,10 @@ CLI: nodes list / nodes stats
 flowchart LR
   C["客户端"]
   subgraph HOST["宿主 Linux"]
-    R["vgd relay<br/>127.0.0.1:2000N"]
-    API["vgd serve<br/>axum + SQLite"]
+    R["vpngate-socks relay<br/>127.0.0.1:2000N"]
+    API["vpngate-socks serve<br/>axum + SQLite"]
     subgraph NS["netns vgN"]
-      A["vgd agent<br/>10.200.N.2:1080"]
+      A["vpngate-socks agent<br/>10.200.N.2:1080"]
       T["tun0"]
       O["openvpn"]
       V["veth eth0<br/>10.200.N.2/30"]
@@ -106,10 +106,10 @@ M1 先实现单隧道（可以没有 relay/HTTP API）；M2 补齐池、relay、
 | agent 监听 | `10.200.<slot>.2:1080` |
 | 默认 relay | `127.0.0.1:20000 + slot` |
 | 隧道设备 | 每个 ns 内固定 `tun0` |
-| 运行目录 | `/run/vpngate/t/<slot>/` |
-| 状态库 | `/var/lib/vgd/vpngate.db` |
+| 运行目录 | `/run/vpngate-socks/t/<slot>/` |
+| 状态库 | `/var/lib/vpngate-socks/vpngate.db` |
 
-`vgd` 二进制用 `current_exe()` 的绝对路径通过 `ip netns exec` 启动 agent，避免 PATH/`/proc/self/exe` 解析错误。
+`vpngate-socks` 二进制用 `current_exe()` 的绝对路径通过 `ip netns exec` 启动 agent，避免 PATH/`/proc/self/exe` 解析错误。
 
 ## 路由与 kill switch
 
@@ -148,7 +148,7 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 
 ## 组件
 
-### `vgd serve`（M2）
+### `vpngate-socks serve`（M2）
 
 - REST API，bind `127.0.0.1:8080`。
 - 管理隧道状态机、slot/IP 池、端口分配、TTL/LRU。
@@ -166,13 +166,13 @@ GET    /v1/nodes?country=JP&proto=tcp&limit=20
 GET    /healthz
 ```
 
-### `vgd agent`（M1）
+### `vpngate-socks agent`（M1）
 
 - 在 ns 内运行，监听 `10.200.N.2:1080`。
 - 手写 SOCKS5：greeting / optional auth / CONNECT / reply，`copy_bidirectional`。
 - 支持 ATYP=domain（socks5h）、IPv4、IPv6；v1 只支持 CONNECT。
 - 域名用 hickory-resolver，显式 nameserver，查询从 ns 走 tun。
-- 通过 `/run/vpngate/t/N/agent.sock` 上报活跃连接数和最后错误。
+- 通过 `/run/vpngate-socks/t/N/agent.sock` 上报活跃连接数和最后错误。
 - 只接受来自 `10.200.N.1` 的连接（可选加固）。
 
 ### relay（M2）
@@ -186,7 +186,7 @@ GET    /healthz
 - 每隧道一个进程，在 ns 内运行。
 - 读取归一化后的配置；固定 `tun0`。
 - `--route-nopull`：不接收 pushed 路由，默认路由由控制面添加。
-- `--management /run/vpngate/t/N/mgmt.sock unix`：读取状态和字节数。
+- `--management /run/vpngate-socks/t/N/mgmt.sock unix`：读取状态和字节数。
 - `--script-security 1`：只允许 OpenVPN 内建脚本，不执行配置里的用户脚本。
 
 ## 生命周期
