@@ -5,7 +5,7 @@
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台并可保存 token；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台、创建/删除管理和 token 保存；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
 
 ## 状态
 
@@ -138,7 +138,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 
 | 方法/路径 | 说明 |
 |---|---|
-| `GET /dashboard` | 实时 HTML 控制台（`/` 307 重定向到此处） |
+| `GET /dashboard` | Web 管理控制台：状态、创建隧道、删除隧道（`/` 307 重定向到此处） |
 | `GET /healthz` | 健康检查 |
 | `GET /metrics` | Prometheus 文本指标 |
 | `GET /v1/pac` | 动态 PAC（需 `--pac-file`；RFC1929 启用时 409） |
@@ -193,7 +193,7 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。配置 API token 后，页面在 401 时弹窗索取 token，存放在 `sessionStorage`（不落盘）；顶部 `Token` 按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。`New tunnel` 表单支持按国家或精确节点 ID 创建（可选协议、TTL、slot），每行有 `Delete` 按钮；写操作走同一套 `/v1` API 和 token。配置 API token 后，页面在 401 时弹窗索取 token，存放在 `sessionStorage`（不落盘）；顶部 `Token` 按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽、出口 IP 变化和 `exit_ip_mismatch`。健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测到出口 IP 时若与节点 IP 不同，发 `exit_ip_mismatch`（warning），提示节点侧可能是 NAT，不判失败；后续变化发 `exit_ip_changed`。HTTP 探测失败会回退到 443 CONNECT 健康检查。
 

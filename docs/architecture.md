@@ -176,12 +176,12 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 每国最多尝试 3 个节点；初始化失败节点进入 600 秒黑名单，下一次尝试选择同国下一节点。
 - 预热隧道是普通记录，查询、PAC、TTL、健康检查和 DELETE 行为一致。
 
-### 指标面板
+### Web 管理与指标面板
 
 - `GET /dashboard` 返回 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
 - 页面无 CDN/外部 JS/CSS；每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，解析 Prometheus 文本并更新卡片与隧道表。
 - 展示 running/starting/stopping、黑名单、created/deleted/evicted/expired/replacements/probes/failures，以及端口、TTL、最后探测/使用和最近错误。
-- 面板只读；HTML 公开，数据请求受可选 API token 保护；401 时弹窗，token 存 `sessionStorage`，`Token` 按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 加载。
+- 面板可管理：`New tunnel` 表单按国家或节点 ID 创建（可选协议/TTL/slot），每行 `Delete` 确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，token 存 `sessionStorage`，`Token` 按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
 
 ### 告警与出口 IP
 
@@ -269,7 +269,7 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay TCP/UDP 接入更新 activity。
 - 启动对账：按实例 slot 区间和运行目录扫描 netns/`/proc`，清理本实例上次崩溃残留。
 - 预热：启动后按国家创建最多 N 个隧道，失败节点短黑名单并重试。
-- 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON、Prometheus 文本和最近告警；表格显示 RX/TX。
+- 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON、Prometheus 文本和最近告警；表格显示 RX/TX，支持创建和删除隧道。
 - 告警：health/replacement/capacity/exit-IP 事件写入 200 条 ring。
 - 流量：agent 从 ns 内 `/proc/net/dev` 读 tun0 rx/tx，经 stats socket 上报；控制面采样并累计，API 和 `/metrics` 暴露。
 - systemd：`User=vpngate-socks`、ambient caps、`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 创建共享 `/run/vpngate-socks` 并把 `/run/netns` 交给服务用户，避免单实例停止时删除其他实例运行目录。
@@ -405,7 +405,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - PAC 只支持 SOCKS5 代理串，不支持在 PAC 中携带 RFC1929 凭据；因此启用认证时 PAC 端点禁用。
 - 预热是 best-effort，不保证每个国家都有可用节点；失败原因写入日志，可通过 API 重试。
 - 预热只在启动时执行，不覆盖后续新增国家；未预热节点首次连接延迟高。
-- 面板 HTML 公开且只读，数据请求受可选 API token 保护；与 API 一样依赖 loopback bind。
+- 面板 HTML 公开且可管理，数据/写请求受可选 API token 保护；与 API 一样依赖 loopback bind。无 token 时本机访问者可创建/删除隧道。
 - 面板每 5 秒轮询，Prometheus 解析失败时状态计数回退到隧道 JSON。
 - 告警只在内存中，进程重启后丢失；没有 webhook/持久化。API 可选 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开。
 - 流量计数每 10 秒采样一次，精度受采样间隔限制；计数只在内存中，重启丢失，不能当计费数据。

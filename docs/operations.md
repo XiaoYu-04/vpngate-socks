@@ -387,7 +387,7 @@ sudo ./target/release/vpngate-socks serve --instance b --slot-base 3 \
 - 探测成功/失败同时更新进程内 EWMA 成功率（`alpha=0.3`，初值 `0.5`），供 `country` 选节点和 replacement 排序使用；重启后丢失。
 - 告警只在内存 ring，重启丢失；无 webhook/持久化。`/dashboard` 显示最近 8 条。
 
-### 指标面板
+### Web 管理与指标面板
 
 浏览器打开：
 
@@ -396,9 +396,10 @@ http://127.0.0.1:8080/dashboard
 ```
 
 - `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
-- 每 5 秒拉取 `/v1/tunnels` 和 `/metrics`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/探测计数。
+- 每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示运行/启动/停止、黑名单、创建/删除/LRU/TTL/换节点/探测计数。
 - 隧道表显示节点、国家、SOCKS5/直连端口、TTL、健康失败、最后探测/使用和最近错误。
-- 页面只读；HTML 本身公开，数据请求受可选 API token 保护。收到 401 时弹窗索取 token，保存在 `sessionStorage`；顶部 `Token` 按钮可替换/清除。依赖 API 只 bind loopback；浏览器已实测带 token 加载和告警显示。
+- `New tunnel` 表单支持按国家或精确节点 ID 创建，可选 `proto`、`ttl_sec`、`slot`；每行 `Delete` 按钮先确认再调用 `DELETE /v1/tunnels/{id}`。写操作与 JSON API 共用可选 bearer token；无 token 时任何能访问 loopback dashboard 的人都能管理隧道。
+- HTML 本身公开；数据请求受可选 API token 保护。收到 401 时弹窗索取 token，保存在 `sessionStorage`；顶部 `Token` 按钮可替换/清除。依赖 API 只 bind loopback；浏览器已实测带 token 加载、创建、删除和告警显示。
 
 限制：
 
@@ -416,7 +417,7 @@ M3 已验收：
 - RFC1929：无认证/错误密码被拒绝，正确密码完成 TCP 和 UDP；`serve` 健康探测 2 次成功、0 失败，无节点误换。
 - PAC：无活动隧道时规则 fail-closed；创建 t1/t2 后动态返回 20001/20002；auth+PAC 返回 409。
 - 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
-- 面板：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；无 JS/console 错误。
+- Web 管理：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；表单创建 t1、删除后回到 No tunnels；带 API token 时 POST/DELETE 正常；无 JS/console 错误。
 - 告警：`/v1/alerts` 记录 capacity eviction 和 node_start_failed；健康探测写入 `exit_ip`；节点 IP `219.100.37.88`、出口 `219.100.37.238` 触发 `exit_ip_mismatch`，面板显示最近告警。
 - 流量计数：真实隧道经 SOCKS5 下载 200000 字节后，`/v1/tunnels` 的 `rx_bytes` 从 773 增至 226921、`tx_bytes` 从 949 增至 11585；`/metrics` 与面板 RX/TX 一致；节点替换后累计值继续增长。
 - EWMA：`serve::tests::ewma_moves_toward_probe_outcomes` 验证成功/失败更新；进程内评分用于 `country` 候选和 replacement。

@@ -120,6 +120,30 @@
   .health-warn { color: var(--warn); }
   .error-text { max-width: 260px; overflow: hidden; text-overflow: ellipsis; color: var(--bad); }
   .empty { padding: 28px 18px !important; color: var(--muted); text-align: center; }
+  .manage-panel { margin-bottom: 14px; }
+  .manage-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; padding: 14px 18px; }
+  .field { display: flex; flex-direction: column; gap: 5px; min-width: 150px; }
+  .field label { color: var(--muted); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+  .field input, .field select {
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+    background: var(--panel-strong); color: var(--text); font: 12px var(--mono);
+  }
+  .field input:focus, .field select:focus { outline: 2px solid var(--accent-dim); border-color: var(--accent); }
+  .field.narrow { min-width: 110px; width: 130px; }
+  button.primary { border-color: var(--accent); background: var(--accent-dim); color: var(--accent); }
+  button.primary:hover { background: color-mix(in srgb, var(--accent) 18%, var(--panel)); }
+  button.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .table-wrap button { padding: 5px 9px; font-size: 11px; }
+  th:last-child, td:last-child:not(.empty) {
+    position: sticky; right: 0; z-index: 2; background: var(--panel);
+    box-shadow: -8px 0 8px -8px rgba(0, 0, 0, .28);
+  }
+  th:last-child { z-index: 3; background: var(--panel-strong); }
+  tbody tr:hover td:last-child:not(.empty) { background: color-mix(in srgb, var(--accent) 4%, var(--panel)); }
+  .form-result { margin: 0 18px 14px; min-height: 1.5em; color: var(--muted); font-size: 12px; }
+  .form-result.ok { color: var(--good); }
+  .form-result.error { color: var(--bad); }
   .alerts-panel { margin-top: 14px; }
   .alerts { display: grid; gap: 8px; padding: 14px 18px; max-height: 300px; overflow: auto; }
   .alert { border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; background: var(--panel-strong); }
@@ -141,6 +165,9 @@
     header { flex-direction: column; gap: 12px; }
     .header-actions { width: 100%; justify-content: space-between; }
     .card .value { font-size: 24px; }
+    .manage-form { align-items: stretch; }
+    .field, .field.narrow { width: 100%; }
+    #create-submit { width: 100%; }
   }
 </style>
 </head>
@@ -178,6 +205,47 @@
     <article class="card"><span class="label">Alerts</span><strong id="metric-alerts" class="value">—</strong><span class="hint">in-memory history</span></article>
   </section>
 
+  <section class="panel manage-panel" aria-label="Create tunnel">
+    <div class="panel-head">
+      <div>
+        <h2>New tunnel</h2>
+        <p>Create by country or exact node ID. Requires the API token when configured.</p>
+      </div>
+      <span class="stamp">POST /v1/tunnels</span>
+    </div>
+    <form id="create-form" class="manage-form" autocomplete="off">
+      <div class="field narrow">
+        <label for="target-mode">Select by</label>
+        <select id="target-mode">
+          <option value="country">Country</option>
+          <option value="node">Node ID</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="target-value">Country / node ID</label>
+        <input id="target-value" name="target" placeholder="JP" required>
+      </div>
+      <div class="field narrow">
+        <label for="proto">Protocol</label>
+        <select id="proto">
+          <option value="">Any</option>
+          <option value="tcp">TCP</option>
+          <option value="udp">UDP</option>
+        </select>
+      </div>
+      <div class="field narrow">
+        <label for="ttl">TTL (seconds)</label>
+        <input id="ttl" type="number" min="1" max="86400" step="1" value="3600">
+      </div>
+      <div class="field narrow">
+        <label for="slot">Slot (optional)</label>
+        <input id="slot" type="number" min="1" max="254" step="1" placeholder="auto">
+      </div>
+      <button id="create-submit" class="primary" type="submit">Create tunnel</button>
+    </form>
+    <p id="create-result" class="form-result" role="status" aria-live="polite">Ready. Writes use the same API token as the JSON API.</p>
+  </section>
+
   <section class="panel" aria-label="Tunnel list">
     <div class="panel-head">
       <div>
@@ -204,10 +272,11 @@
             <th scope="col">Last probe</th>
             <th scope="col">Last used</th>
             <th scope="col">Last error</th>
+            <th scope="col">Actions</th>
           </tr>
         </thead>
         <tbody id="tunnels-body">
-          <tr><td class="empty" colspan="14">Loading…</td></tr>
+          <tr><td class="empty" colspan="15">Loading…</td></tr>
         </tbody>
       </table>
     </div>
@@ -335,13 +404,27 @@ function stateCell(state) {
   return td;
 }
 
+function actionCell(id) {
+  const td = document.createElement("td");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "danger";
+  button.textContent = "Delete";
+  button.title = id ? `Delete ${id}` : "Delete tunnel";
+  button.setAttribute("aria-label", id ? `Delete tunnel ${id}` : "Delete tunnel");
+  button.disabled = !id;
+  button.addEventListener("click", () => deleteTunnel(id));
+  td.appendChild(button);
+  return td;
+}
+
 function renderTunnels(tunnels) {
   const body = $("tunnels-body");
   body.replaceChildren();
   if (!Array.isArray(tunnels) || tunnels.length === 0) {
     const row = document.createElement("tr");
     const empty = cell("No tunnels", "empty");
-    empty.colSpan = 14;
+    empty.colSpan = 15;
     row.appendChild(empty);
     body.appendChild(row);
     return;
@@ -362,6 +445,7 @@ function renderTunnels(tunnels) {
     row.appendChild(cell(formatTime(tunnel.last_probe_at), "muted"));
     row.appendChild(cell(formatTime(tunnel.last_used_at), "muted"));
     row.appendChild(cell(tunnel.last_error || "—", tunnel.last_error ? "error-text" : "muted", tunnel.last_error || ""));
+    row.appendChild(actionCell(tunnel.id));
     body.appendChild(row);
   }
 }
@@ -425,8 +509,13 @@ function authHeaders() {
   return apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
 }
 
-async function authorizedFetch(url) {
-  let response = await fetch(url, { cache: "no-store", headers: authHeaders() });
+async function authorizedFetch(url, options = {}) {
+  const request = () => fetch(url, {
+    ...options,
+    cache: "no-store",
+    headers: { ...(options.headers || {}), ...authHeaders() }
+  });
+  let response = await request();
   if (response.status === 401 && !tokenPrompted) {
     tokenPrompted = true;
     const entered = window.prompt("API token required (leave empty to cancel)");
@@ -434,7 +523,7 @@ async function authorizedFetch(url) {
       apiToken = entered.trim();
       if (apiToken) sessionStorage.setItem(TOKEN_KEY, apiToken);
       else sessionStorage.removeItem(TOKEN_KEY);
-      response = await fetch(url, { cache: "no-store", headers: authHeaders() });
+      response = await request();
     }
   }
   return response;
@@ -450,6 +539,90 @@ function setError(message) {
   const error = $("error");
   error.textContent = message || "";
   error.classList.toggle("hidden", !message);
+}
+
+function setFormMessage(message, kind = "") {
+  const result = $("create-result");
+  result.textContent = message;
+  result.className = `form-result ${kind}`.trim();
+}
+
+async function apiError(response, action) {
+  let detail = "";
+  try {
+    const body = await response.json();
+    detail = body.error || "";
+  } catch {
+    detail = "";
+  }
+  return `${action} failed: HTTP ${response.status}${detail ? `: ${detail}` : ""}`;
+}
+
+async function createTunnel(event) {
+  event.preventDefault();
+  const mode = $("target-mode").value;
+  const target = $("target-value").value.trim();
+  if (!target) {
+    setFormMessage("Enter a country or node ID.", "error");
+    $("target-value").focus();
+    return;
+  }
+  const ttl = Number($("ttl").value);
+  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 86400) {
+    setFormMessage("TTL must be an integer between 1 and 86400.", "error");
+    return;
+  }
+  const payload = { ttl_sec: ttl };
+  if (mode === "node") payload.node_id = target;
+  else payload.country = target.toUpperCase();
+  const proto = $("proto").value;
+  if (proto) payload.proto = proto;
+  const slotText = $("slot").value.trim();
+  if (slotText) {
+    const slot = Number(slotText);
+    if (!Number.isInteger(slot) || slot < 1 || slot > 254) {
+      setFormMessage("Slot must be an integer between 1 and 254.", "error");
+      return;
+    }
+    payload.slot = slot;
+  }
+
+  const button = $("create-submit");
+  button.disabled = true;
+  setFormMessage("Creating tunnel…");
+  try {
+    const response = await authorizedFetch("/v1/tunnels", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!response.ok) {
+      setFormMessage(await apiError(response, "Create"), "error");
+      return;
+    }
+    const tunnel = await response.json();
+    setFormMessage(`Created ${tunnel.id}${tunnel.socks5 ? ` at ${tunnel.socks5}` : ""}.`, "ok");
+    await refresh();
+  } catch (error) {
+    setFormMessage(`Create failed: ${error.message}`, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function deleteTunnel(id) {
+  if (!id || !window.confirm(`Delete tunnel ${id}?`)) return;
+  try {
+    const response = await authorizedFetch(`/v1/tunnels/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (!response.ok) {
+      setError(await apiError(response, `Delete ${id}`));
+      return;
+    }
+    setFormMessage(`Deleted ${id}.`, "ok");
+    await refresh();
+  } catch (error) {
+    setError(`Delete ${id} failed: ${error.message}`);
+  }
 }
 
 async function refresh() {
@@ -483,6 +656,10 @@ async function refresh() {
   }
 }
 
+$("create-form").addEventListener("submit", createTunnel);
+$("target-mode").addEventListener("change", () => {
+  $("target-value").placeholder = $("target-mode").value === "node" ? "219.100.37.9:443" : "JP";
+});
 $("refresh").addEventListener("click", refresh);
 $("token").addEventListener("click", () => {
   const entered = window.prompt("API bearer token (empty to clear)", apiToken);
