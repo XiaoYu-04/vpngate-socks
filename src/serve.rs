@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -246,6 +247,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/pac", get(pac_script))
         .route("/v1/alerts", get(alerts))
         .route("/v1/nodes", get(nodes))
+        .route("/v1/nodes/{id}/latency", get(node_latency))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
         .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
@@ -355,6 +357,79 @@ async fn nodes(
     .map_err(ApiError::internal)?;
 
     Ok(Json(rows))
+}
+
+#[derive(Debug, Serialize)]
+struct NodeLatency {
+    node_id: String,
+    latency_ms: Option<f64>,
+    error: Option<String>,
+}
+
+async fn node_latency(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<NodeLatency>, ApiError> {
+    let db_path = state.manager.db_path.clone();
+    let id_for_db = id.clone();
+    let node = tokio::task::spawn_blocking(move || {
+        let db = Db::open(&db_path)?;
+        db.get_node(&id_for_db)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::internal)?;
+    let node = node.ok_or_else(|| ApiError::not_found(format!("node {id} not found")))?;
+    let ip: IpAddr = node
+        .meta
+        .ip
+        .parse()
+        .map_err(|_| ApiError::bad_request(format!("node {id} has an invalid IP")))?;
+
+    let mut command = Command::new("ping");
+    command
+        .args(["-n", "-c", "1", "-W", "1"])
+        .arg(ip.to_string())
+        .kill_on_drop(true);
+    let result = timeout(Duration::from_secs(2), command.output()).await;
+    let (latency_ms, error) = match result {
+        Ok(Ok(output)) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            match parse_ping_latency(&stdout) {
+                Some(latency_ms) => (Some(latency_ms), None),
+                None => (None, Some("ping output has no latency".to_owned())),
+            }
+        }
+        Ok(Ok(output)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = stderr
+                .lines()
+                .chain(stdout.lines())
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("ping failed");
+            (None, Some(detail.trim().to_owned()))
+        }
+        Ok(Err(error)) => (None, Some(error.to_string())),
+        Err(_) => (None, Some("ping timed out".to_owned())),
+    };
+    Ok(Json(NodeLatency {
+        node_id: id,
+        latency_ms,
+        error,
+    }))
+}
+
+fn parse_ping_latency(output: &str) -> Option<f64> {
+    output.lines().find_map(|line| {
+        let (_, tail) = line.split_once("time=")?;
+        tail.split_whitespace()
+            .next()?
+            .trim_end_matches("ms")
+            .parse()
+            .ok()
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2048,6 +2123,16 @@ mod tests {
         );
         assert!(choose_slot(Some(1), &used_ns, &used_records, &Instance::default()).is_err());
         assert!(choose_slot(Some(0), &used_ns, &used_records, &Instance::default()).is_err());
+    }
+
+    #[test]
+    fn parses_ping_latency() {
+        let sample = "64 bytes from 219.100.37.9: icmp_seq=1 ttl=52 time=12.3 ms";
+        assert_eq!(parse_ping_latency(sample), Some(12.3));
+        assert_eq!(
+            parse_ping_latency("1 packets transmitted, 0 received"),
+            None
+        );
     }
 
     #[test]

@@ -134,6 +134,9 @@
   button.primary:hover { background: color-mix(in srgb, var(--accent) 18%, var(--panel)); }
   button.use { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
   button.use:hover { border-color: var(--accent); color: var(--accent); }
+  button.measure { color: var(--muted); }
+  button.measure:hover { color: var(--accent); border-color: var(--accent); }
+  .table-wrap td button + button { margin-left: 6px; }
   .node-status { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
   .node-status.error { color: var(--bad); }
   button.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
@@ -299,13 +302,14 @@
             <th scope="col">端口</th>
             <th scope="col">API Score</th>
             <th scope="col">Ping</th>
+            <th scope="col">本地延迟</th>
             <th scope="col">Speed（原始）</th>
             <th scope="col">会话数</th>
             <th scope="col">操作</th>
           </tr>
         </thead>
         <tbody id="nodes-body">
-          <tr><td class="empty" colspan="9">加载中…</td></tr>
+          <tr><td class="empty" colspan="10">加载中…</td></tr>
         </tbody>
       </table>
     </div>
@@ -507,17 +511,46 @@ function useNode(id) {
   $("target-value").focus();
 }
 
-function nodeAction(id) {
+function nodeAction(id, latencyCell) {
   const td = document.createElement("td");
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "use";
-  button.textContent = "选用";
-  button.title = `使用节点 ${id}`;
-  button.setAttribute("aria-label", `使用节点 ${id}`);
-  button.addEventListener("click", () => useNode(id));
-  td.appendChild(button);
+  const measure = document.createElement("button");
+  measure.type = "button";
+  measure.className = "measure";
+  measure.textContent = "测延迟";
+  measure.title = `检测到 ${id} 的本地 ICMP 延迟`;
+  measure.setAttribute("aria-label", `检测节点 ${id} 的延迟`);
+  measure.addEventListener("click", () => measureNode(id, latencyCell, measure));
+  const use = document.createElement("button");
+  use.type = "button";
+  use.className = "use";
+  use.textContent = "选用";
+  use.title = `使用节点 ${id}`;
+  use.setAttribute("aria-label", `使用节点 ${id}`);
+  use.addEventListener("click", () => useNode(id));
+  td.append(measure, use);
   return td;
+}
+
+async function measureNode(id, cell, button) {
+  button.disabled = true;
+  cell.textContent = "测量中…";
+  cell.className = "mono muted";
+  cell.title = "";
+  try {
+    const response = await authorizedFetch(`/v1/nodes/${encodeURIComponent(id)}/latency`);
+    if (!response.ok) throw new Error(await apiError(response, "检测延迟"));
+    const result = await response.json();
+    if (result.latency_ms == null) throw new Error(result.error || "检测失败");
+    cell.textContent = `${Number(result.latency_ms).toFixed(1)} ms`;
+    cell.className = "mono";
+    cell.title = "本地 ICMP RTT";
+  } catch (error) {
+    cell.textContent = "失败";
+    cell.className = "mono error-text";
+    cell.title = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderNodes(nodes) {
@@ -526,7 +559,7 @@ function renderNodes(nodes) {
   if (!Array.isArray(nodes) || nodes.length === 0) {
     const row = document.createElement("tr");
     const empty = cell("没有匹配节点，可调整筛选条件或先抓取节点。", "empty");
-    empty.colSpan = 9;
+    empty.colSpan = 10;
     row.appendChild(empty);
     body.appendChild(row);
     return;
@@ -541,9 +574,11 @@ function renderNodes(nodes) {
     row.appendChild(cell(config.remote_port ?? "—", "mono"));
     row.appendChild(cell(formatCount(meta.score), "mono", "API Score"));
     row.appendChild(cell(`${formatCount(meta.ping)} ms`, "mono"));
+    const latency = cell("—", "mono");
+    row.appendChild(latency);
     row.appendChild(cell(formatCount(meta.speed), "mono", "Speed 原始值"));
     row.appendChild(cell(formatCount(meta.num_vpn_sessions), "mono"));
-    row.appendChild(nodeAction(meta.id));
+    row.appendChild(nodeAction(meta.id, latency));
     body.appendChild(row);
   }
 }
