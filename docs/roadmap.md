@@ -72,7 +72,7 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 51 个测试；`cargo fmt --check`、严格 clippy
+- [x] 53 个测试；`cargo fmt --check`、严格 clippy
 
 待做：
 
@@ -100,7 +100,7 @@ M2 当前验收：
 - [x] 节点预热：启动后 top-N 国家各建一个隧道，最多 3 节点重试，不驱逐已有隧道
 - [x] 指标面板：`/dashboard` 自包含 HTML，5 秒刷新隧道与 Prometheus 计数器
 - [x] 告警：出口 IP 变化、连续失败、换节点、节点启动失败、容量和 prewarm；`/v1/alerts` + 面板
-- [ ] 多实例隔离（独立地址池/端口/NAT chain）
+- [x] 多实例隔离：独立实例名、不重叠 slot 区间、运行目录和 scoped reconcile；已实测双实例
 
 ## v1 非目标
 
@@ -117,7 +117,7 @@ M2 当前验收：
 |---|---|---|
 | 隧道 | 外置 `openvpn` 2.6+ | 实测 2.7.0；纯 Rust 不务实；VPN Gate 无 WireGuard |
 | 隔离 | 每隧道 netns + veth | 断线即无默认路由；DNS 不泄漏 |
-| 规模 | M2 起 8 个并发 | M1 每次前台一个 |
+| 规模 | M2 起 8 个并发；M3 多实例分片 slot | M1 每次前台一个 |
 | 预热 | 启动时 top-N 国家；默认关闭 | 每个国家一个隧道，失败重试/短黑名单 |
 | 协议 | TCP CONNECT + IPv4 UDP + 可选 RFC1929 + PAC | API 认证放 M3 后续 |
 | 认证 | SOCKS5 可选 RFC1929；HTTP API 无认证 | PAC 依赖无认证 SOCKS5；仍只 bind loopback/veth |

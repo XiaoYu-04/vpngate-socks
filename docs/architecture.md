@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板和告警已实现。EWMA 评分和 API 认证待做。
+本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板、告警和多实例隔离已实现。EWMA 评分和 API 认证待做。
 
 ## 目标与非目标
 
@@ -32,7 +32,8 @@ v1 非目标：
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
-| 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家 | 先验证稳定性；M2 按需创建，M3 可选预热 |
+| 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家、多实例 | 先验证稳定性；M2 按需创建，M3 可选预热/分片 |
+| 多实例 | 独立实例名、全局 slot 区间、运行目录 | 地址/netns/端口/NAT 由 slot 派生，不共享 slot |
 | 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC | UDP/认证/PAC 已实现 |
 
 ## M0：节点目录
@@ -69,7 +70,7 @@ CLI: nodes list / nodes stats
 - `tunnel up <node-id>` 前台创建 netns/veth，启动 openvpn 和 agent，退出时清理。
 - 模块：`openvpn`（配置白名单）、`netns`（netns/veth/NAT）、`tunnel`（生命周期）、`socks5`（agent）、`relay`。
 - 已真实验收：入口 `219.100.37.9`，SOCKS5 出口 `219.100.37.233`；pushed DNS `10.233.254.254`；tun down 后请求失败；SIGTERM 清理 netns/veth/iptables/运行目录。
-- M1 只支持一个前台进程；M2 已加 serve/CRUD/池；TTL、健康检查、启动对账仍待做。
+- M1 只支持一个前台进程；M2 已加 serve/CRUD/池/TTL/健康检查/启动对账。
 
 ## M2：控制面（进行中）
 
@@ -79,8 +80,8 @@ CLI: nodes list / nodes stats
 - 已实现：`ttl_sec`（默认 3600，1..86400）和后台 reaper；到期后停止隧道并清理。
 - 已实现：每 10 秒通过 ns 内 agent 探测 `api.ipify.org:80` 并读取出口 IP（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同 slot/relay 端口重建，最多 3 次替代。
 - 已实现：达到 `max_tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity，健康探测走直连不参与 LRU。
-- 已实现：启动对账扫描 `vg*` netns、运行目录和 `/proc` cmdline，TERM/KILL 残留进程并删除规则/链接/目录。
-- 已实现：`packaging/vpngate-socks.service`，专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；`StateDirectory`/`RuntimeDirectory`、私有 xtables lock、`/run/netns` 权限、systemd 停机和崩溃重启。
+- 已实现：启动对账按实例 slot 区间/运行目录/`/proc` cmdline 清理残留，TERM/KILL 并删除规则/链接/目录，不影响其他实例。
+- 已实现：`packaging/vpngate-socks.service`，专用 `vpngate-socks` 用户 + ambient `CAP_NET_ADMIN`/`CAP_SYS_ADMIN`；`StateDirectory`、共享 `/run/vpngate-socks`、私有 xtables lock、`/run/netns` 权限、systemd 停机和崩溃重启。
 - 已实现：`GET /metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL/换节点/健康探测计数。
 - 已实现：每隧道 500 行 openvpn/agent 日志 ring；`GET /v1/tunnels/{id}/logs?limit=N` 返回最近 N 行（默认 200）。
 - 已验收：API 创建、SOCKS5 出口、DELETE、TTL、健康换节点/黑名单、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、systemd 启停/重启、metrics/logs 查询、8 隧道并发。
@@ -123,7 +124,7 @@ flowchart LR
 
 M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在；RFC1929 在建链前完成。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板与告警（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警与多实例（已实现）
 
 ### UDP ASSOCIATE
 
@@ -176,20 +177,30 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 健康探测优先 CONNECT `api.ipify.org:80` 并发 HTTP GET，解析出口 IP；失败时回退到 443 CONNECT 健康检查且本次不产生 exit IP。
 - 出口 IP 首次成功只记录；后续成功探测不同则告警。换节点时清空，避免旧出口误报。
 - 告警消息在入 ring 前截断到 800 字符，日志同样使用截断后的消息。
-- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、面板显示告警；51 个测试。
+- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、面板显示告警；53 个测试。
+
+### 多实例隔离
+
+- `serve --instance NAME --slot-base N` 为实例分配全局 slot 区间 `N..N+max_tunnels-1`；不同实例必须不重叠。
+- 由于 netns/veth 名称、`10.200.<slot>.1/2` 地址、relay `20000+slot` 和 per-slot iptables 都由全局 slot 派生，区间不重叠即地址/端口/NAT 隔离。
+- 默认实例 `default` 运行目录仍为 `/run/vpngate-socks/t/<slot>`；其他实例为 `/run/vpngate-socks/instances/<name>/t/<slot>`。
+- 启动对账只扫描本实例的 slot 区间/运行目录，进程 cmdline 必须匹配本实例运行目录；因此一个实例重启不会杀另一个实例的 netns/进程。
+- API、dashboard、PAC 和指标各自属于实例自己的 HTTP 监听端口；tunnel ID 为全局 `t<slot>`。
+- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；53 个测试。
 
 ## 地址与端口规划
 
 | 项 | 值 |
 |---|---|
-| slot | `1..254`；M1 每次一个，M2 最多 8 个 |
+| slot | `1..254`；每个实例独占一段不重叠区间 |
 | 宿主 veth | `10.200.<slot>.1/30` |
 | ns veth | `10.200.<slot>.2/30` |
 | agent TCP | `10.200.<slot>.2:1080` |
 | agent UDP | `10.200.<slot>.2:1081`（关联期间） |
 | 默认 relay | `127.0.0.1:20000 + slot`（TCP + UDP） |
 | 隧道设备 | 每个 ns 内固定 `tun0` |
-| 运行目录 | `/run/vpngate-socks/t/<slot>/` |
+| 默认实例运行目录 | `/run/vpngate-socks/t/<slot>/` |
+| 多实例运行目录 | `/run/vpngate-socks/instances/<name>/t/<slot>/` |
 | 状态库 | `/var/lib/vpngate-socks/vpngate.db` |
 
 `vpngate-socks` 二进制用 `current_exe()` 的绝对路径通过 `ip netns exec` 启动 agent，避免 PATH/`/proc/self/exe` 解析错误。
@@ -241,11 +252,11 @@ iptables -A FORWARD -i <wan> -o vg+ -m conntrack --ctstate RELATED,ESTABLISHED -
 - 健康探测：每 10 秒 SOCKS5 `CONNECT api.ipify.org:80` + HTTP 读取出口 IP；HTTP 失败回退 443 CONNECT。连续 2 次失败或 openvpn 退出 → 黑名单 10 分钟 → 同 slot/relay 重建，最多 3 次。
 - API DTO 暴露 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`；换节点期间状态为 `starting`。
 - LRU：满 8 个时淘汰 `last_used_at` 最旧的运行中隧道；relay TCP/UDP 接入更新 activity。
-- 启动对账：扫描 netns/运行目录/`/proc`，清理上次崩溃残留。
+- 启动对账：按实例 slot 区间和运行目录扫描 netns/`/proc`，清理本实例上次崩溃残留。
 - 预热：启动后按国家创建最多 N 个隧道，失败节点短黑名单并重试。
 - 面板：`/dashboard` 自包含 HTML，每 5 秒拉取隧道 JSON、Prometheus 文本和最近告警。
 - 告警：health/replacement/capacity/exit-IP 事件写入 200 条 ring。
-- systemd：`User=vpngate-socks`、ambient caps、`RuntimeDirectory`/`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 将 `/run/netns` 交给服务用户。
+- systemd：`User=vpngate-socks`、ambient caps、`StateDirectory`、私有 `XTABLES_LOCKFILE`；`ExecStartPre` 创建共享 `/run/vpngate-socks` 并把 `/run/netns` 交给服务用户，避免单实例停止时删除其他实例运行目录。
 - 停机：并行通知所有隧道停止，最多等待 25 秒；unit `TimeoutStopSec=45`。
 - 观测：`/metrics` 是手写 Prometheus 文本（无额外依赖）；每隧道日志由 250ms 轮询 openvpn/agent 文件写入 500 行 ring，API 按 `limit` 取尾部。
 - 已验收：8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测全部成功；DELETE 后全部清理。
@@ -364,7 +375,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 | tun 被 down | 默认路由失效；已有连接断开，新连接失败 |
 | agent 崩溃 | tunnel 进程收到退出事件；M2 黑名单当前节点并换节点重建 |
 | 健康探测连续失败 | M2 黑名单当前节点，同 slot/relay 换节点重建（最多 3 次） |
-| 控制面崩溃 | M2 `serve` 重启时启动对账清理 `vg*`/运行目录/残留进程；M1 需手工清理 |
+| 控制面崩溃 | M2 `serve` 重启时按实例 slot/运行目录对账清理残留；M1 需手工清理 |
 | serve SIGTERM | 停止所有隧道，删除 iptables/veth/netns/运行目录（已验收） |
 | Ctrl-C / SIGTERM | 停止 relay/agent/openvpn，删除 iptables/veth/netns/运行目录 |
 | API 返回空/格式变 | 解析为空 → 拒绝替换；旧缓存保留 |
@@ -383,9 +394,9 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 - 面板无认证且只读；与 API 一样依赖 loopback bind。
 - 面板每 5 秒轮询，Prometheus 解析失败时状态计数回退到隧道 JSON。
 - 告警只在内存中，进程重启后丢失；没有 webhook/持久化，API 与面板均无认证。
-- 8 并发已实测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
+- 8 并发已实测；启动对账只覆盖本实例 slot/运行目录/已知 cmdline，未知残留需手工清理。
 - 日志 ring 只在内存中，进程重启后丢失；磁盘日志仍按隧道运行目录保留，DELETE 时删除。
 - systemd 单元会把 `/run/netns` chown 给 `vpngate-socks`；专用主机适用，和别的 netns 工具共用时需调整权限。
 - M1 无 `tunnel down/list`；M2 通过 HTTP DELETE 停止。
 - Linux only；netns/veth/MASQUERADE 是硬依赖。
-- 单机单实例；多实例需要独立的地址/端口/NAT 命名空间。
+- 单机可运行多个实例，但必须使用不同实例名、不重叠 slot 区间和不同 HTTP 端口；不支持两个实例共享 slot 区间。

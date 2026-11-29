@@ -25,7 +25,7 @@ use crate::alerts::{ALERT_CAPACITY, Alert, AlertStore, truncate_message};
 use crate::db::Db;
 use crate::logbuf::{self, LogRing};
 use crate::model::{Node, NodeFilter, NodeRow, SortBy};
-use crate::netns::{self, NetnsConfig};
+use crate::netns::{self, Instance, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
 use crate::pac::PacConfig;
 use crate::shutdown;
@@ -45,6 +45,7 @@ const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
 type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>);
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     db_path: &Path,
     listen: SocketAddr,
@@ -53,6 +54,8 @@ pub async fn run(
     pac_file: Option<PathBuf>,
     prewarm_count: usize,
     prewarm_countries: Vec<String>,
+    instance_name: String,
+    slot_base: u8,
 ) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
@@ -60,6 +63,8 @@ pub async fn run(
     if prewarm_count > max_tunnels {
         bail!("prewarm must not exceed max_tunnels");
     }
+    let instance = Instance::new(&instance_name, slot_base, max_tunnels)
+        .context("configure serve instance")?;
     let prewarm_countries = select_prewarm_countries(db_path, prewarm_count, prewarm_countries)?;
     let credentials = auth_file
         .as_deref()
@@ -74,13 +79,21 @@ pub async fn run(
         .context("load PAC rules")?
         .map(Arc::new);
 
-    match netns::reconcile_stale() {
+    match netns::reconcile_stale(&instance) {
         Ok(0) => {}
-        Ok(count) => tracing::info!(count, "reconciled stale tunnels"),
+        Ok(count) => tracing::info!(
+            instance = instance.name(),
+            count,
+            "reconciled stale tunnels"
+        ),
         Err(error) => tracing::warn!(%error, "startup reconciliation failed"),
     }
 
-    let manager = Arc::new(Manager::new(db_path.to_path_buf(), max_tunnels));
+    let manager = Arc::new(Manager::new_with_instance(
+        db_path.to_path_buf(),
+        max_tunnels,
+        instance,
+    ));
     let state = AppState {
         manager: manager.clone(),
         create_lock: Arc::new(AsyncMutex::new(())),
@@ -535,6 +548,7 @@ fn load_node(
 struct Manager {
     db_path: PathBuf,
     max_tunnels: usize,
+    instance: Instance,
     metrics: Metrics,
     alerts: AlertStore,
     state: Mutex<ManagerState>,
@@ -652,10 +666,16 @@ struct Reserved {
 }
 
 impl Manager {
+    #[cfg(test)]
     fn new(db_path: PathBuf, max_tunnels: usize) -> Self {
+        Self::new_with_instance(db_path, max_tunnels, Instance::default())
+    }
+
+    fn new_with_instance(db_path: PathBuf, max_tunnels: usize, instance: Instance) -> Self {
         Self {
             db_path,
             max_tunnels,
+            instance,
             metrics: Metrics::default(),
             alerts: AlertStore::new(),
             state: Mutex::new(ManagerState {
@@ -769,7 +789,7 @@ impl Manager {
 
         let used_ns = netns::used_slots().map_err(ApiError::internal)?;
         let used_records: HashSet<u8> = state.tunnels.values().map(|record| record.slot).collect();
-        let slot = choose_slot(requested_slot, &used_ns, &used_records)?;
+        let slot = choose_slot(requested_slot, &used_ns, &used_records, &self.instance)?;
         let relay_port = 20_000 + u16::from(slot);
         netns::check_relay_port(relay_port).map_err(ApiError::conflict)?;
 
@@ -1268,6 +1288,7 @@ async fn supervise(
             &normalized,
             activity.clone(),
             logs.clone(),
+            manager.instance.run_root().to_path_buf(),
             auth_file.clone(),
         )
         .await
@@ -1616,10 +1637,14 @@ fn choose_slot(
     requested: Option<u8>,
     used_ns: &HashSet<u8>,
     used_records: &HashSet<u8>,
+    instance: &Instance,
 ) -> Result<u8, ApiError> {
+    let (base, end) = (instance.slot_base(), instance.slot_end());
     if let Some(slot) = requested {
-        if !(1..=254).contains(&slot) {
-            return Err(ApiError::bad_request("slot must be between 1 and 254"));
+        if !instance.contains_slot(slot) {
+            return Err(ApiError::bad_request(format!(
+                "slot must be between {base} and {end} for this instance"
+            )));
         }
         if used_ns.contains(&slot) || used_records.contains(&slot) {
             return Err(ApiError::conflict(format!("slot {slot} is in use")));
@@ -1627,8 +1652,7 @@ fn choose_slot(
         return Ok(slot);
     }
 
-    for slot in 1..=254u16 {
-        let slot = slot as u8;
+    for slot in base..=end {
         if !used_ns.contains(&slot) && !used_records.contains(&slot) {
             return Ok(slot);
         }
@@ -1739,22 +1763,45 @@ mod tests {
     fn chooses_the_first_free_slot() {
         let used_ns = HashSet::new();
         let used_records = HashSet::new();
-        assert_eq!(choose_slot(None, &used_ns, &used_records).unwrap(), 1);
+        assert_eq!(
+            choose_slot(None, &used_ns, &used_records, &Instance::default()).unwrap(),
+            1
+        );
     }
 
     #[test]
     fn skips_used_slots() {
         let used_ns = HashSet::from([1, 3]);
         let used_records = HashSet::from([2, 4]);
-        assert_eq!(choose_slot(None, &used_ns, &used_records).unwrap(), 5);
+        assert_eq!(
+            choose_slot(None, &used_ns, &used_records, &Instance::default()).unwrap(),
+            5
+        );
     }
 
     #[test]
     fn respects_a_requested_slot() {
         let used_ns = HashSet::from([1]);
         let used_records = HashSet::new();
-        assert_eq!(choose_slot(Some(7), &used_ns, &used_records).unwrap(), 7);
-        assert!(choose_slot(Some(1), &used_ns, &used_records).is_err());
-        assert!(choose_slot(Some(0), &used_ns, &used_records).is_err());
+        assert_eq!(
+            choose_slot(Some(7), &used_ns, &used_records, &Instance::default()).unwrap(),
+            7
+        );
+        assert!(choose_slot(Some(1), &used_ns, &used_records, &Instance::default()).is_err());
+        assert!(choose_slot(Some(0), &used_ns, &used_records, &Instance::default()).is_err());
+    }
+
+    #[test]
+    fn respects_instance_slot_range() {
+        let instance = Instance::new("second", 9, 2).unwrap();
+        let used_ns = HashSet::new();
+        let used_records = HashSet::new();
+        assert_eq!(
+            choose_slot(None, &used_ns, &used_records, &instance).unwrap(),
+            9
+        );
+        assert!(choose_slot(Some(1), &used_ns, &used_records, &instance).is_err());
+        assert!(choose_slot(Some(9), &used_ns, &used_records, &instance).is_ok());
+        assert!(choose_slot(Some(11), &used_ns, &used_records, &instance).is_err());
     }
 }

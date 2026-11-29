@@ -67,7 +67,15 @@ pub async fn up(
     let activity = Arc::new(AtomicI64::new(now_unix()));
     let logs = Arc::new(LogRing::new(logbuf::LOG_CAPACITY));
 
-    let mut tunnel = Tunnel::start(config, &normalized, activity, logs, auth_file).await?;
+    let mut tunnel = Tunnel::start(
+        config,
+        &normalized,
+        activity,
+        logs,
+        PathBuf::from("/run/vpngate-socks"),
+        auth_file,
+    )
+    .await?;
     println!("tunnel up: slot {}", tunnel.config.slot);
     println!(
         "node: {} ({}) proto {}",
@@ -93,6 +101,7 @@ pub async fn up(
 pub(crate) struct Tunnel {
     config: NetnsConfig,
     activity: Arc<AtomicI64>,
+    run_root: PathBuf,
     dir: PathBuf,
     openvpn_log: PathBuf,
     agent_log: PathBuf,
@@ -115,13 +124,15 @@ impl Tunnel {
         normalized: &NormalizedConfig,
         activity: Arc<AtomicI64>,
         logs: Arc<LogRing>,
+        run_root: PathBuf,
         auth_file: Option<PathBuf>,
     ) -> Result<Self> {
-        let dir = PathBuf::from(format!("/run/vpngate-socks/t/{}", config.slot));
+        let dir = run_root.join("t").join(config.slot.to_string());
         let (exit_tx, exit_rx) = mpsc::channel(4);
         let mut tunnel = Self {
             config,
             activity,
+            run_root,
             dir: dir.clone(),
             openvpn_log: dir.join("openvpn.log"),
             agent_log: dir.join("agent.log"),
@@ -146,10 +157,10 @@ impl Tunnel {
     }
 
     async fn setup(&mut self, normalized: &NormalizedConfig) -> Result<()> {
-        let root = Path::new("/run/vpngate-socks");
-        fs::create_dir_all(root).context("create /run/vpngate-socks")?;
+        let root = &self.run_root;
+        fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))
-            .context("chmod /run/vpngate-socks")?;
+            .with_context(|| format!("chmod {}", root.display()))?;
         if self.dir.exists() {
             fs::remove_dir_all(&self.dir)
                 .with_context(|| format!("remove stale {}", self.dir.display()))?;

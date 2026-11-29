@@ -21,6 +21,7 @@ EnvironmentFile=-/etc/vpngate-socks/service.env
 ExecStartPre=+/usr/bin/install -d -m 0755 /run/netns
 ExecStartPre=+/usr/bin/chown vpngate-socks:vpngate-socks /run/netns
 ExecStartPre=+/usr/bin/chmod 0755 /run/netns
+ExecStartPre=+/usr/bin/install -d -o vpngate-socks -g vpngate-socks -m 0700 /run/vpngate-socks
 ExecStart=/usr/local/bin/vpngate-socks serve --listen 127.0.0.1:8080 --max-tunnels 8
 Restart=on-failure
 RestartSec=2
@@ -29,8 +30,6 @@ TimeoutStopSec=45
 LimitNOFILE=65536
 UMask=0077
 
-RuntimeDirectory=vpngate-socks
-RuntimeDirectoryMode=0700
 StateDirectory=vpngate-socks
 StateDirectoryMode=0700
 

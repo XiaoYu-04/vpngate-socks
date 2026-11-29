@@ -133,7 +133,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 - 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80`（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
 - API 记录包含 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`；换节点期间 `state=starting`。
 - 达到 `--max-tunnels` 时淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入更新 activity。
-- `serve` 启动时扫描 `vg*` netns、`/run/vpngate-socks/t/*`、`/proc` cmdline，清理上次崩溃残留；不要在已有前台 `tunnel up` 时启动 serve（单实例假设）。
+- `serve` 启动时只扫描本实例 slot 区间、本实例运行目录和匹配的 `/proc` cmdline；默认实例使用 `/run/vpngate-socks/t/*`，多实例使用 `/run/vpngate-socks/instances/<name>/t/*`。
 - 停止：Ctrl-C/SIGTERM 先停 HTTP，再停止所有隧道并删除 netns/veth/iptables/运行目录。
 - `GET /metrics` 提供 Prometheus 文本；`GET /v1/tunnels/{id}/logs?limit=200` 返回该隧道 500 行内存 ring 的尾部。
 
@@ -168,13 +168,14 @@ curl -sS http://127.0.0.1:8080/healthz
 单元关键设置（完整文件见 `packaging/vpngate-socks.service`）：
 
 - `User=vpngate-socks`、`AmbientCapabilities=CAP_NET_ADMIN CAP_SYS_ADMIN`、`CapabilityBoundingSet` 只保留这两项，`NoNewPrivileges=yes`。
-- `StateDirectory=vpngate-socks` + `VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db`；`RuntimeDirectory=vpngate-socks`。
-- `ExecStartPre=+` 确保 `/run/netns` 存在、属于服务用户、权限 0755；unit 的 `ReadWritePaths` 包含 `/run/netns`。
+- `StateDirectory=vpngate-socks` + `VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db`。
+- `ExecStartPre=+` 创建共享 `/run/vpngate-socks`，并确保 `/run/netns` 存在、属于服务用户、权限 0755；unit 的 `ReadWritePaths` 包含两者。共享 runtime 根不被单个 unit 停止清除，多实例可共存。
+- `VPNGATE_SOCKS_INSTANCE` / `VPNGATE_SOCKS_SLOT_BASE` 可为每个实例设置独立的名称和 slot 区间。
 - `XTABLES_LOCKFILE=/run/vpngate-socks/xtables.lock`，服务用户不需要写全局 `/run/xtables.lock`。
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`LimitNOFILE=65536`。
 - `KillMode=mixed`：systemd 只向主进程发 SIGTERM，服务并行停止所有隧道；`TimeoutStopSec=45`。
 - `Restart=on-failure`、`RestartSec=2`。
-- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`、`VPNGATE_SOCKS_PAC_FILE`、`VPNGATE_SOCKS_PREWARM`/`VPNGATE_SOCKS_PREWARM_COUNTRIES`。
+- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`、`VPNGATE_SOCKS_PAC_FILE`、`VPNGATE_SOCKS_PREWARM`/`VPNGATE_SOCKS_PREWARM_COUNTRIES`、`VPNGATE_SOCKS_INSTANCE`/`VPNGATE_SOCKS_SLOT_BASE`。
 
 验证：
 
@@ -276,7 +277,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板与告警（已实现）
+## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警与多实例（已实现）
 
 客户端流程：
 
@@ -344,6 +345,22 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 - 预热隧道是普通隧道，可通过 `GET /v1/tunnels` 或 PAC 使用；TTL、健康检查、DELETE 一致。
 - 可通过 `VPNGATE_SOCKS_PREWARM` / `VPNGATE_SOCKS_PREWARM_COUNTRIES` 注入 systemd `service.env`。
 
+### 多实例
+
+```bash
+# 实例 A：slot 1..2，API 18080
+sudo ./target/release/vpngate-socks serve --instance a --slot-base 1 \
+  --max-tunnels 2 --listen 127.0.0.1:18080
+# 实例 B：slot 3..4，API 18081
+sudo ./target/release/vpngate-socks serve --instance b --slot-base 3 \
+  --max-tunnels 2 --listen 127.0.0.1:18081
+```
+
+- 实例名用于运行目录 `/run/vpngate-socks/instances/<name>`；slot 区间必须不重叠，地址/netns/relay/iptables 由全局 slot 派生。
+- 启动对账只清理本实例的 slot 和运行目录；不同实例的 API/dashboard/PAC/指标互相独立。
+- systemd 多实例：每个实例使用独立 unit/drop-in，设置 `VPNGATE_SOCKS_INSTANCE`、`VPNGATE_SOCKS_SLOT_BASE`、不同的 `ExecStart --listen` 和不同的 `service.env`；共享 `/var/lib/vpngate-socks` 数据库和 `/run/vpngate-socks` 根。
+- 默认实例 `default` 保持旧运行目录布局；不要复用实例名或 slot 区间。
+
 ### 告警
 
 - `GET /v1/alerts?limit=N` 返回最近 200 条内存告警；`/metrics` 暴露 `vpngate_socks_alerts_total`。
@@ -382,6 +399,7 @@ M3 已验收：
 - 预热：`--prewarm 2` 启动后自动创建 t1/t2，端口 20001/20002；无 netns/iptables 残留。
 - 面板：`/dashboard` 浏览器打开后显示 running 计数、黑名单、探测计数和隧道行；无 JS/console 错误。
 - 告警：`/v1/alerts` 记录 capacity eviction 和 node_start_failed；健康探测写入 `exit_ip`，面板显示最近告警。
+- 多实例：a/slot 1 与 b/slot 9 同时运行，`vg1`/`vg9`、`20001`/`20009`、独立运行目录；SIGKILL a 重启只清理 vg1，b 的隧道和出口仍可用。
 
 ## 观测（M2 已实现）
 

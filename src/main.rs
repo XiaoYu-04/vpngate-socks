@@ -95,6 +95,8 @@ async fn main() -> Result<()> {
             pac_file,
             prewarm,
             prewarm_countries,
+            instance,
+            slot_base,
         } => {
             let listen: SocketAddr = listen.parse().context("parse --listen")?;
             serve::run(
@@ -105,6 +107,8 @@ async fn main() -> Result<()> {
                 pac_file,
                 prewarm,
                 prewarm_countries,
+                instance,
+                slot_base,
             )
             .await?;
         }

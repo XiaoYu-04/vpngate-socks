@@ -2,11 +2,82 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+
+#[derive(Debug, Clone)]
+pub struct Instance {
+    name: String,
+    run_root: PathBuf,
+    slot_base: u8,
+    slot_count: u8,
+}
+
+impl Instance {
+    pub fn new(name: &str, slot_base: u8, max_tunnels: usize) -> Result<Self> {
+        if name.is_empty()
+            || name.len() > 32
+            || !name.chars().all(|character| {
+                character.is_ascii_alphanumeric() || character == '_' || character == '-'
+            })
+        {
+            bail!("instance name must be 1..32 chars of ASCII letters, digits, '-' or '_'");
+        }
+        if !(1..=8).contains(&max_tunnels) {
+            bail!("max_tunnels must be between 1 and 8");
+        }
+        if slot_base == 0 || usize::from(slot_base) + max_tunnels - 1 > 254 {
+            bail!("slot range must be within 1..=254");
+        }
+        let run_root = if name == "default" {
+            PathBuf::from("/run/vpngate-socks")
+        } else {
+            PathBuf::from("/run/vpngate-socks")
+                .join("instances")
+                .join(name)
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            run_root,
+            slot_base,
+            slot_count: u8::try_from(max_tunnels).unwrap_or(8),
+        })
+    }
+
+    pub fn run_root(&self) -> &Path {
+        &self.run_root
+    }
+
+    pub fn slot_base(&self) -> u8 {
+        self.slot_base
+    }
+
+    pub fn slot_end(&self) -> u8 {
+        self.slot_base.saturating_add(self.slot_count - 1)
+    }
+
+    pub fn contains_slot(&self, slot: u8) -> bool {
+        (self.slot_base..=self.slot_end()).contains(&slot)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self {
+            name: "default".to_owned(),
+            run_root: PathBuf::from("/run/vpngate-socks"),
+            slot_base: 1,
+            slot_count: 8,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct NetnsConfig {
@@ -114,21 +185,25 @@ pub fn used_slots() -> Result<HashSet<u8>> {
         .collect())
 }
 
-pub fn reconcile_stale() -> Result<usize> {
+pub fn reconcile_stale(instance: &Instance) -> Result<usize> {
     let mut slots = HashSet::new();
 
     if let Ok(output) = run("ip", &["netns", "list"]) {
         for line in output.lines() {
             if let Some(slot) = line.split_whitespace().next().and_then(parse_slot_name) {
-                slots.insert(slot);
+                if instance.contains_slot(slot) {
+                    slots.insert(slot);
+                }
             }
         }
     }
 
-    if let Ok(entries) = std::fs::read_dir("/run/vpngate-socks/t") {
+    if let Ok(entries) = std::fs::read_dir(instance.run_root().join("t")) {
         for entry in entries.flatten() {
             if let Some(slot) = parse_slot_name(&entry.file_name().to_string_lossy()) {
-                slots.insert(slot);
+                if instance.contains_slot(slot) {
+                    slots.insert(slot);
+                }
             }
         }
     }
@@ -142,15 +217,17 @@ pub fn reconcile_stale() -> Result<usize> {
                 continue;
             };
             let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-            if let Some(slot) = slot_from_cmdline(&cmdline) {
-                slots.insert(slot);
-                let _ = pid;
+            if let Some(slot) = slot_from_cmdline_in(&cmdline, instance.run_root()) {
+                if instance.contains_slot(slot) {
+                    slots.insert(slot);
+                    let _ = pid;
+                }
             }
         }
     }
 
     for slot in &slots {
-        kill_slot_processes(*slot);
+        kill_slot_processes(*slot, instance);
     }
 
     let wan = default_interface().ok();
@@ -168,13 +245,13 @@ pub fn reconcile_stale() -> Result<usize> {
             run_ignore("ip", &["link", "del", &format!("vg{slot}")]);
             run_ignore("ip", &["netns", "del", &format!("vg{slot}")]);
         }
-        let _ = std::fs::remove_dir_all(format!("/run/vpngate-socks/t/{slot}"));
+        let _ = std::fs::remove_dir_all(instance.run_root().join("t").join(slot.to_string()));
     }
 
     Ok(slots.len())
 }
 
-fn kill_slot_processes(slot: u8) {
+fn kill_slot_processes(slot: u8, instance: &Instance) {
     let mut pids = HashSet::new();
     if let Ok(output) = run("ip", &["netns", "pids", &format!("vg{slot}")]) {
         for line in output.lines() {
@@ -193,7 +270,7 @@ fn kill_slot_processes(slot: u8) {
                 continue;
             };
             let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-            if slot_from_cmdline(&cmdline) == Some(slot) {
+            if slot_from_cmdline_in(&cmdline, instance.run_root()) == Some(slot) {
                 pids.insert(pid);
             }
         }
@@ -224,9 +301,14 @@ fn parse_slot_name(name: &str) -> Option<u8> {
         .filter(|slot| (1..=254).contains(slot))
 }
 
+#[cfg(test)]
 fn slot_from_cmdline(cmdline: &str) -> Option<u8> {
-    let marker = "/run/vpngate-socks/t/";
-    let rest = &cmdline[cmdline.find(marker)? + marker.len()..];
+    slot_from_cmdline_in(cmdline, Path::new("/run/vpngate-socks"))
+}
+
+fn slot_from_cmdline_in(cmdline: &str, run_root: &Path) -> Option<u8> {
+    let marker = format!("{}/t/", run_root.display());
+    let rest = &cmdline[cmdline.find(&marker)? + marker.len()..];
     let digits: String = rest
         .chars()
         .take_while(|character| character.is_ascii_digit())
@@ -557,6 +639,33 @@ mod tests {
             Some(7)
         );
         assert_eq!(slot_from_cmdline("vpngate-socks serve"), None);
+    }
+
+    #[test]
+    fn scopes_instance_slots_and_paths() {
+        let instance = Instance::new("second", 9, 2).unwrap();
+        assert_eq!(
+            instance.run_root(),
+            Path::new("/run/vpngate-socks/instances/second")
+        );
+        assert!(instance.contains_slot(9));
+        assert!(instance.contains_slot(10));
+        assert!(!instance.contains_slot(1));
+        assert!(!instance.contains_slot(11));
+        assert_eq!(
+            slot_from_cmdline_in(
+                "openvpn --config /run/vpngate-socks/instances/second/t/10/client.ovpn",
+                instance.run_root()
+            ),
+            Some(10)
+        );
+        assert_eq!(
+            slot_from_cmdline_in(
+                "openvpn --config /run/vpngate-socks/t/10/client.ovpn",
+                instance.run_root()
+            ),
+            None
+        );
     }
 
     #[test]

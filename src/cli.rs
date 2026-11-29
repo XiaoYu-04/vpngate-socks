@@ -70,6 +70,24 @@ pub enum Command {
             value_name = "CC"
         )]
         prewarm_countries: Vec<String>,
+
+        /// Instance name for independent run directory/reconciliation
+        #[arg(
+            long,
+            env = "VPNGATE_SOCKS_INSTANCE",
+            default_value = "default",
+            value_name = "NAME"
+        )]
+        instance: String,
+
+        /// First global slot owned by this instance
+        #[arg(
+            long,
+            env = "VPNGATE_SOCKS_SLOT_BASE",
+            default_value_t = 1,
+            value_name = "N"
+        )]
+        slot_base: u8,
     },
 
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint

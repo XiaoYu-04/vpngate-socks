@@ -5,7 +5,7 @@
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA/API 认证待做。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板和告警已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台；`/v1/alerts` 记录健康和容量事件。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警和多实例隔离已实现。认证通过 0600/0640 credentials 文件启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/dashboard` 提供实时控制台；`/v1/alerts` 记录健康和容量事件；每个实例使用独立 slot 区间和运行目录。
 
 ## 状态
 
@@ -14,7 +14,7 @@
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
 | M2 | 控制面、8 隧道池、健康检查、systemd | 核心完成：serve/CRUD/池/TTL/健康/LRU/对账/metrics/logs/unit/8 并发 |
-| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警 | 进行中：UDP/RFC1929/PAC/预热/面板/告警已完成 |
+| M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警、多实例 | 进行中：UDP/RFC1929/PAC/预热/面板/告警/多实例已完成 |
 
 M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。EWMA 评分和 API 认证在 M2/M3 后续。
 
@@ -131,6 +131,8 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 | `--pac-file PATH` | 可选 PAC 规则 JSON；也可用 `VPNGATE_SOCKS_PAC_FILE` |
 | `--prewarm N` | 启动后预热 top-N 国家，默认 0；可用 `VPNGATE_SOCKS_PREWARM` |
 | `--prewarm-country CC,...` | 指定预热国家；也可用 `VPNGATE_SOCKS_PREWARM_COUNTRIES` |
+| `--instance NAME` | 实例名，默认 `default`；非默认实例独立运行目录/对账 |
+| `--slot-base N` | 本实例第一个全局 slot，默认 1；各实例区间必须不重叠 |
 
 已实现端点：
 
@@ -151,7 +153,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 
 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80` 的出口 IP（HTTP 失败时回退到 443 CONNECT）。连续 2 次失败或 openvpn 退出时：把当前节点加入 10 分钟黑名单，在同一 slot/relay 端口上重建，最多尝试 3 个替代节点；换节点期间 API `state` 为 `starting`，成功后恢复 `running`，客户端端口不变。
 
-达到 `--max-tunnels` 时，新创建会淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入会更新 `last_used_at`，健康探测走直连不会污染 LRU。`serve` 启动时扫描 `vg*` netns、`/run/vpngate-socks/t/*` 和进程 cmdline，清理上次崩溃残留的 openvpn/agent、iptables、veth 和 netns。
+达到 `--max-tunnels` 时，新创建会淘汰 `last_used_at` 最旧的运行中隧道；relay 客户端接入会更新 `last_used_at`，健康探测走直连不会污染 LRU。`serve` 启动时只扫描本实例 slot 区间、本实例运行目录和匹配的进程 cmdline，清理上次崩溃残留，不触碰其他实例。
 
 每个隧道在内存中保留 openvpn/agent 日志 ring（500 行，行前缀 `openvpn:`/`agent:`）；`GET /v1/tunnels/{id}/logs` 返回 JSON `{id, lines}`。`/metrics` 暴露隧道状态、黑名单、创建/删除/LRU/TTL、换节点和健康探测计数。
 
@@ -181,6 +183,19 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/TTL/错误和最近告警。面板只读且无认证，默认只 bind loopback。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽和出口 IP 变化。健康探测经 `api.ipify.org:80` 读取出口 IP，首次记录不告警，后续变化发 `exit_ip_changed`；HTTP 探测失败会回退到 443 CONNECT 健康检查。
+
+多实例：每个 `serve` 用 `--instance NAME --slot-base N` 占用一段不重叠的全局 slot，地址、netns/veth、relay 端口和 iptables 规则都由 slot 派生；实例默认运行目录 `/run/vpngate-socks/instances/<name>`，启动对账只清理自己的 slot/运行目录，不会清理其他实例。示例：
+
+```bash
+# 实例 A：slot 1..2，API 18080
+sudo ./target/release/vpngate-socks serve --instance a --slot-base 1 \
+  --max-tunnels 2 --listen 127.0.0.1:18080
+# 实例 B：slot 3..4，API 18081
+sudo ./target/release/vpngate-socks serve --instance b --slot-base 3 \
+  --max-tunnels 2 --listen 127.0.0.1:18081
+```
+
+不同实例必须使用不同 `--instance`、不同 slot 区间和不同 HTTP 端口；默认实例 `default` 仍使用旧 `/run/vpngate-socks/t/<slot>` 布局。
 
 ### `tunnel up <NODE_ID>`
 
@@ -239,7 +254,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 51 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
+当前 53 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
 
 ## 文档
 
