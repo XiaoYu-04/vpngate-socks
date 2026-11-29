@@ -5,12 +5,13 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use vpngate_socks::api;
-use vpngate_socks::cli::{Cli, Command, NodesCommand};
+use vpngate_socks::cli::{Cli, Command, NodesCommand, TunnelCommand};
 use vpngate_socks::db::Db;
 use vpngate_socks::model::NodeFilter;
 use vpngate_socks::openvpn;
 use vpngate_socks::output;
 use vpngate_socks::socks5;
+use vpngate_socks::tunnel;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -84,6 +85,15 @@ async fn main() -> Result<()> {
                 let normalized = openvpn::normalize(&node.config_b64, ip, port)
                     .context("normalize OpenVPN config")?;
                 output::print_node(&node, &normalized);
+            }
+        },
+        Command::Tunnel { command } => match command {
+            TunnelCommand::Up {
+                node_id,
+                slot,
+                relay_port,
+            } => {
+                tunnel::up(db_path.as_path(), &node_id, slot, relay_port).await?;
             }
         },
         Command::Agent { listen, dns, stats } => {

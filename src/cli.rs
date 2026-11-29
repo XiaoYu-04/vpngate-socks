@@ -31,6 +31,12 @@ pub enum Command {
         command: NodesCommand,
     },
 
+    /// Create a foreground VPN tunnel and local SOCKS5 endpoint
+    Tunnel {
+        #[command(subcommand)]
+        command: TunnelCommand,
+    },
+
     /// Internal SOCKS5 data-plane agent
     #[command(hide = true)]
     Agent {
@@ -100,6 +106,24 @@ pub enum NodesCommand {
         /// Node ID from `nodes list` (ip:port)
         #[arg(value_name = "NODE_ID")]
         node_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TunnelCommand {
+    /// Create a tunnel in the foreground; Ctrl-C tears it down
+    Up {
+        /// Node ID from `nodes list` (ip:port)
+        #[arg(value_name = "NODE_ID")]
+        node_id: String,
+
+        /// Namespace/slot number, 1..254
+        #[arg(long, value_name = "N")]
+        slot: Option<u8>,
+
+        /// Loopback relay port; defaults to 20000 + slot
+        #[arg(long, value_name = "PORT")]
+        relay_port: Option<u16>,
     },
 }
 
