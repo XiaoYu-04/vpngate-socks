@@ -44,6 +44,10 @@ pub enum Command {
         /// Maximum concurrent tunnels (1..=8)
         #[arg(long, default_value_t = 8, value_name = "N")]
         max_tunnels: usize,
+
+        /// Optional RFC1929 credentials file (username:password)
+        #[arg(long, env = "VPNGATE_SOCKS_AUTH_FILE", value_name = "PATH")]
+        auth_file: Option<PathBuf>,
     },
 
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint
@@ -74,6 +78,10 @@ pub enum Command {
         /// Public UDP relay address returned to SOCKS5 clients
         #[arg(long, value_name = "ADDR")]
         udp_public: Option<String>,
+
+        /// Optional RFC1929 credentials file (username:password)
+        #[arg(long, value_name = "PATH")]
+        auth_file: Option<PathBuf>,
     },
 }
 
@@ -147,6 +155,10 @@ pub enum TunnelCommand {
         /// Loopback relay port; defaults to 20000 + slot
         #[arg(long, value_name = "PORT")]
         relay_port: Option<u16>,
+
+        /// Optional RFC1929 credentials file (username:password)
+        #[arg(long, env = "VPNGATE_SOCKS_AUTH_FILE", value_name = "PATH")]
+        auth_file: Option<PathBuf>,
     },
 }
 

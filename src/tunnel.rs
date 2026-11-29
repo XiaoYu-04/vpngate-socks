@@ -23,6 +23,7 @@ use crate::netns::{self, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
 use crate::relay::Relay;
 use crate::shutdown;
+use crate::socks5;
 
 const MANAGEMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const VPN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,8 +36,12 @@ pub async fn up(
     node_id: &str,
     slot: Option<u8>,
     relay_port: Option<u16>,
+    auth_file: Option<PathBuf>,
 ) -> Result<()> {
     netns::preflight()?;
+    if let Some(path) = &auth_file {
+        socks5::validate_auth_file(path).context("validate SOCKS5 auth file")?;
+    }
 
     let db = Db::open(db_path).with_context(|| format!("open database {}", db_path.display()))?;
     let node = db
@@ -62,7 +67,7 @@ pub async fn up(
     let activity = Arc::new(AtomicI64::new(now_unix()));
     let logs = Arc::new(LogRing::new(logbuf::LOG_CAPACITY));
 
-    let mut tunnel = Tunnel::start(config, &normalized, activity, logs).await?;
+    let mut tunnel = Tunnel::start(config, &normalized, activity, logs, auth_file).await?;
     println!("tunnel up: slot {}", tunnel.config.slot);
     println!(
         "node: {} ({}) proto {}",
@@ -96,6 +101,7 @@ pub(crate) struct Tunnel {
     relay: Option<JoinHandle<()>>,
     relay_addr: Option<SocketAddr>,
     logs: Arc<LogRing>,
+    auth_file: Option<PathBuf>,
     log_task: Option<JoinHandle<()>>,
     exit_tx: mpsc::Sender<ExitEvent>,
     exit_rx: mpsc::Receiver<ExitEvent>,
@@ -109,6 +115,7 @@ impl Tunnel {
         normalized: &NormalizedConfig,
         activity: Arc<AtomicI64>,
         logs: Arc<LogRing>,
+        auth_file: Option<PathBuf>,
     ) -> Result<Self> {
         let dir = PathBuf::from(format!("/run/vpngate-socks/t/{}", config.slot));
         let (exit_tx, exit_rx) = mpsc::channel(4);
@@ -123,6 +130,7 @@ impl Tunnel {
             relay: None,
             relay_addr: None,
             logs,
+            auth_file,
             log_task: None,
             exit_tx,
             exit_rx,
@@ -227,7 +235,11 @@ impl Tunnel {
             .args(["--udp-listen"])
             .arg(format!("{}:{AGENT_UDP_PORT}", self.config.ns_ip))
             .args(["--udp-public"])
-            .arg(self.config.relay_addr().to_string())
+            .arg(self.config.relay_addr().to_string());
+        if let Some(auth_file) = &self.auth_file {
+            agent_command.args(["--auth-file"]).arg(auth_file);
+        }
+        agent_command
             .args(["--stats"])
             .arg(&stats_path)
             .stdin(Stdio::null())

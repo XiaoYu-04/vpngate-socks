@@ -13,6 +13,8 @@ Group=vpngate-socks
 WorkingDirectory=/var/lib/vpngate-socks
 Environment=VPNGATE_SOCKS_DB=/var/lib/vpngate-socks/vpngate.db
 Environment=XTABLES_LOCKFILE=/run/vpngate-socks/xtables.lock
+# Optional: VPNGATE_SOCKS_AUTH_FILE=/etc/vpngate-socks/socks.auth
+EnvironmentFile=-/etc/vpngate-socks/service.env
 ExecStartPre=+/usr/bin/install -d -m 0755 /run/netns
 ExecStartPre=+/usr/bin/chown vpngate-socks:vpngate-socks /run/netns
 ExecStartPre=+/usr/bin/chmod 0755 /run/netns

@@ -174,6 +174,7 @@ curl -sS http://127.0.0.1:8080/healthz
 - `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`、`LimitNOFILE=65536`。
 - `KillMode=mixed`：systemd 只向主进程发 SIGTERM，服务并行停止所有隧道；`TimeoutStopSec=45`。
 - `Restart=on-failure`、`RestartSec=2`。
+- 可选 `EnvironmentFile=-/etc/vpngate-socks/service.env`，用于设置 `VPNGATE_SOCKS_AUTH_FILE`。
 
 验证：
 
@@ -186,6 +187,25 @@ curl -sS --socks5-hostname 127.0.0.1:20001 https://api.ipify.org
 ip netns list
 sudo iptables -S | grep -E 'vg[0-9]'
 ```
+
+启用 RFC1929：
+
+```bash
+sudo install -d -m 0755 /etc/vpngate-socks
+printf 'alice:s3cret\n' | sudo tee /etc/vpngate-socks/socks.auth >/dev/null
+sudo chown root:vpngate-socks /etc/vpngate-socks/socks.auth
+sudo chmod 0640 /etc/vpngate-socks/socks.auth
+printf 'VPNGATE_SOCKS_AUTH_FILE=/etc/vpngate-socks/socks.auth\n' \
+  | sudo tee /etc/vpngate-socks/service.env >/dev/null
+sudo chmod 0644 /etc/vpngate-socks/service.env
+sudo systemctl restart vpngate-socks
+
+curl -sS --proxy-user alice:s3cret --socks5-hostname 127.0.0.1:20001 \
+  https://api.ipify.org
+# 无认证客户端返回 "No authentication method was acceptable."
+```
+
+凭证文件是单行 `username:password`，密码可含冒号，用户名/密码各 1..255 字节；启用后 agent 只接受 method `0x02`，健康探测也会带认证。HTTP API 仍无认证。
 
 说明：
 
@@ -256,11 +276,11 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 - 8 个隧道同时探测的握手延迟分布（失败率已测为 0）。
 
-## M3：UDP ASSOCIATE（IPv4，已实现）
+## M3：UDP ASSOCIATE 与 RFC1929（已实现）
 
 客户端流程：
 
-1. 和普通 SOCKS5 一样连接 `127.0.0.1:2000N/TCP`，完成无认证 greeting。
+1. 和普通 SOCKS5 一样连接 `127.0.0.1:2000N/TCP`，完成 greeting；启用认证时先完成 RFC1929。
 2. 发 `CMD=3`（UDP ASSOCIATE），目标地址可填 `0.0.0.0:0`。
 3. 读取成功 reply 的 `BND.ADDR:BND.PORT`，即 `127.0.0.1:2000N`。
 4. 把 SOCKS5 UDP 报文（`RSV=0, FRAG=0, ATYP, DST, PORT, DATA`）发到该 UDP 端口；TCP 控制连接保持打开。
@@ -272,12 +292,19 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - agent 在 `CMD=3` 时 bind `1081`，解析 UDP 头，目标 socket 绑 `0.0.0.0:0`（让内核选择 tun0 源地址），把响应按源地址封装回 relay。
 - relay 记录最近 UDP 客户端，把 agent 返回报文发回给它；UDP 报文也更新 LRU activity。
 
+### RFC1929
+
+- 通过 `--auth-file PATH` 或 `VPNGATE_SOCKS_AUTH_FILE=/path` 启用；文件单行 `username:password`，权限建议 `0600`/`0640`。
+- agent 选择 method `0x02`，校验用户名和密码；失败返回 `[1,1]`，不提供服务。
+- `serve` 启动时校验文件，并把同一路径传给每个 agent；健康探测会先认证，避免认证启用后误判不健康。
+- `tunnel up` 和 `serve` 都支持；HTTP API 仍无认证。
+
 限制：
 
-- 只支持 IPv4 目标；IPv6 目标会被丢弃。
+- 只支持 IPv4 UDP 目标；IPv6 UDP 目标会被丢弃。
 - 只处理 `FRAG=0`；分片 UDP 不转发。
 - 每个隧道同一时间只支持一个 UDP 关联；第二个 `CMD=3` 返回失败。TCP CONNECT 不受影响。
-- 无 SOCKS5 认证；只 bind `127.0.0.1`。
+- SOCKS5 认证可选；未启用时仍是无认证本地代理。
 
 M3 已验收：
 
@@ -285,6 +312,7 @@ M3 已验收：
 - 同一 UDP 关联访问 host echo、pushed DNS（节点实际地址）、`1.1.1.1:53`、`8.8.8.8:53` 均收到正确响应。
 - 关闭 TCP 控制连接后 UDP 关联释放；无 netns/进程/iptables 残留。
 - agent 日志（debug）显示 `UDP ASSOCIATE opened`、`UDP target send`、`UDP target reply`。
+- RFC1929：无认证/错误密码被拒绝，正确密码完成 TCP 和 UDP；`serve` 健康探测 2 次成功、0 失败，无节点误换。
 
 ## 观测（M2 已实现）
 
@@ -303,7 +331,7 @@ M3 已验收：
 ## 安全清单
 
 - M1/M2/M3 relay（TCP+UDP）和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
-- v1 无 SOCKS5/API 认证；不要暴露到 LAN/公网。需要暴露时先加认证和防火墙。
+- SOCKS5 可启用 RFC1929；HTTP API 无认证。不要暴露到 LAN/公网；需要暴露时先加 API 认证和防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - 只给服务 `CAP_NET_ADMIN` + `CAP_SYS_ADMIN`，不要给完整 root；配置/密钥文件 `0600`。

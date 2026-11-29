@@ -1,11 +1,11 @@
 # vpngate-socks
 
-把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。**M1/M2 核心已完成，M3 的 IPv4 UDP ASSOCIATE 已实现**。
+把 VPN Gate 公共节点变成本地 SOCKS5 端口的服务。**M1/M2 核心已完成，M3 的 IPv4 UDP ASSOCIATE 和 RFC1929 认证已实现**。
 
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA/API 认证待做。
-- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）已实现；UDP 经同一 `127.0.0.1:2000N` 端口和 netns 内 agent 走 VPN。RFC1929、PAC 待做。
+- **M3**：SOCKS5 UDP ASSOCIATE（IPv4）和 RFC1929 用户名/密码认证已实现。认证通过 0600/0640 credentials 文件启用，UDP/TCP 和健康探测共用；PAC 待做。
 
 ## 状态
 
@@ -14,11 +14,11 @@
 | M0 | API 抓取、CSV/配置解析、SQLite、CLI | 已完成 |
 | M1 | 单隧道 netns + openvpn + SOCKS5，kill switch | 已完成（前台） |
 | M2 | 控制面、8 隧道池、健康检查、systemd | 核心完成：serve/CRUD/池/TTL/健康/LRU/对账/metrics/logs/unit/8 并发 |
-| M3 | UDP ASSOCIATE、RFC1929、PAC、面板 | 进行中：IPv4 UDP ASSOCIATE 已完成 |
+| M3 | UDP ASSOCIATE、RFC1929、PAC、面板 | 进行中：IPv4 UDP + RFC1929 已完成 |
 
 M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。EWMA 评分和 API 认证在 M2/M3 后续。
 
-设计决策：外置 `openvpn` 二进制、每隧道一个 netns、支持 TCP CONNECT + IPv4 UDP ASSOCIATE、无认证、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
+设计决策：外置 `openvpn` 二进制、每隧道一个 netns、支持 TCP CONNECT + IPv4 UDP ASSOCIATE、可选 RFC1929、不预热、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
@@ -150,6 +150,8 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 
 UDP ASSOCIATE 使用同一 SOCKS5 端口：TCP 控制连接发 `CMD=3`，回复的 `BND.ADDR:BND.PORT` 就是 `127.0.0.1:2000N`；客户端随后把带 SOCKS5 UDP 头的报文发到该 UDP 端口。v1 支持 IPv4、要求 `FRAG=0`，每个隧道同时只支持一个 UDP 关联。
 
+可选 RFC1929：credentials 文件格式为单行 `username:password`（UTF-8，密码可含冒号，各不超过 255 字节）；`tunnel up`/`serve` 用 `--auth-file PATH` 或 `VPNGATE_SOCKS_AUTH_FILE` 启用，客户端用 SOCKS5 username/password。启用后健康探测也会认证，HTTP API 本身仍未认证。
+
 ### `tunnel up <NODE_ID>`
 
 前台创建单个隧道。需要 root；Ctrl-C 或 SIGTERM 触发清理。
@@ -207,7 +209,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 45 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/错误码、TCP/UDP relay、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
+当前 46 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护。
 
 ## 文档
 
@@ -217,9 +219,9 @@ cargo test
 
 ## 安全与合规
 
-M0 没有网络监听，也不会执行节点配置。M1/M2：
+M0 没有网络监听，也不会执行节点配置。M1/M2/M3：
 
-- relay/API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；v1 无 SOCKS5/API 认证，不要暴露到 LAN/公网。
+- relay/API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；SOCKS5 可启用 RFC1929，但 HTTP API 无认证，不要暴露到 LAN/公网。
 - 公共节点不可信：出口能看到流量元数据、明文 HTTP/DNS、SNI，能注入/钓鱼；HTTPS 内容仍是端到端加密，但不要把公共节点当匿名或可信出口。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - VPN Gate 是志愿者实验项目；商用或滥用可能违反其条款，并受当地法律约束。

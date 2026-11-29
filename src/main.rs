@@ -91,17 +91,19 @@ async fn main() -> Result<()> {
         Command::Serve {
             listen,
             max_tunnels,
+            auth_file,
         } => {
             let listen: SocketAddr = listen.parse().context("parse --listen")?;
-            serve::run(db_path.as_path(), listen, max_tunnels).await?;
+            serve::run(db_path.as_path(), listen, max_tunnels, auth_file).await?;
         }
         Command::Tunnel { command } => match command {
             TunnelCommand::Up {
                 node_id,
                 slot,
                 relay_port,
+                auth_file,
             } => {
-                tunnel::up(db_path.as_path(), &node_id, slot, relay_port).await?;
+                tunnel::up(db_path.as_path(), &node_id, slot, relay_port, auth_file).await?;
             }
         },
         Command::Agent {
@@ -110,6 +112,7 @@ async fn main() -> Result<()> {
             stats,
             udp_listen,
             udp_public,
+            auth_file,
         } => {
             let listen: SocketAddr = listen.parse().context("parse --listen")?;
             let dns: IpAddr = dns.parse().context("parse --dns")?;
@@ -121,7 +124,7 @@ async fn main() -> Result<()> {
                 .map(|address| address.parse::<SocketAddr>())
                 .transpose()
                 .context("parse --udp-public")?;
-            socks5::Agent::bind(listen, dns, stats, udp_listen, udp_public)
+            socks5::Agent::bind(listen, dns, stats, udp_listen, udp_public, auth_file)
                 .await?
                 .run()
                 .await?;

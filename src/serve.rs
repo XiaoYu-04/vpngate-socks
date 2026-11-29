@@ -27,6 +27,7 @@ use crate::model::{Node, NodeFilter, NodeRow, SortBy};
 use crate::netns::{self, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
 use crate::shutdown;
+use crate::socks5::{self, Credentials};
 use crate::tunnel::Tunnel;
 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
@@ -40,10 +41,21 @@ const BLACKLIST_TTL_SECS: i64 = 600;
 
 type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>);
 
-pub async fn run(db_path: &Path, listen: SocketAddr, max_tunnels: usize) -> Result<()> {
+pub async fn run(
+    db_path: &Path,
+    listen: SocketAddr,
+    max_tunnels: usize,
+    auth_file: Option<PathBuf>,
+) -> Result<()> {
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
     }
+    let credentials = auth_file
+        .as_deref()
+        .map(socks5::load_credentials)
+        .transpose()
+        .context("load SOCKS5 auth file")?
+        .map(Arc::new);
 
     match netns::reconcile_stale() {
         Ok(0) => {}
@@ -52,7 +64,7 @@ pub async fn run(db_path: &Path, listen: SocketAddr, max_tunnels: usize) -> Resu
     }
 
     let manager = Arc::new(Manager::new(db_path.to_path_buf(), max_tunnels));
-    let app = router(manager.clone());
+    let app = router(manager.clone(), auth_file, credentials);
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind HTTP listener on {listen}"))?;
@@ -78,7 +90,11 @@ async fn reap_loop(manager: Arc<Manager>) {
     }
 }
 
-fn router(manager: Arc<Manager>) -> Router {
+fn router(
+    manager: Arc<Manager>,
+    auth_file: Option<PathBuf>,
+    credentials: Option<Arc<Credentials>>,
+) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
@@ -89,6 +105,8 @@ fn router(manager: Arc<Manager>) -> Router {
         .with_state(AppState {
             manager,
             create_lock: Arc::new(AsyncMutex::new(())),
+            auth_file,
+            credentials,
         })
 }
 
@@ -96,6 +114,8 @@ fn router(manager: Arc<Manager>) -> Router {
 struct AppState {
     manager: Arc<Manager>,
     create_lock: Arc<AsyncMutex<()>>,
+    auth_file: Option<PathBuf>,
+    credentials: Option<Arc<Credentials>>,
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -221,12 +241,16 @@ async fn create_tunnel(
     let (ready_tx, ready_rx) = oneshot::channel();
     let manager = state.manager.clone();
     let task_id = reserved.id.clone();
+    let auth_file = state.auth_file.clone();
+    let credentials = state.credentials.clone();
     tokio::spawn(supervise(
         manager,
         task_id,
         reserved.slot,
         reserved.relay_port,
         reserved.logs,
+        auth_file,
+        credentials,
         node,
         normalized,
         activity,
@@ -929,6 +953,8 @@ async fn supervise(
     slot: u8,
     relay_port: u16,
     logs: Arc<LogRing>,
+    auth_file: Option<PathBuf>,
+    credentials: Option<Arc<Credentials>>,
     mut node: Node,
     mut normalized: NormalizedConfig,
     activity: Arc<AtomicI64>,
@@ -967,7 +993,15 @@ async fn supervise(
             }
         };
 
-        match Tunnel::start(config, &normalized, activity.clone(), logs.clone()).await {
+        match Tunnel::start(
+            config,
+            &normalized,
+            activity.clone(),
+            logs.clone(),
+            auth_file.clone(),
+        )
+        .await
+        {
             Ok(mut tunnel) => {
                 if *stop_rx.borrow() {
                     if let Some(sender) = ready_tx.take() {
@@ -998,6 +1032,7 @@ async fn supervise(
                     id.clone(),
                     direct,
                     stop_rx.clone(),
+                    credentials.clone(),
                     health_tx,
                 ));
                 let outcome = tokio::select! {
@@ -1095,6 +1130,7 @@ async fn health_loop(
     id: String,
     probe_addr: SocketAddr,
     stop_rx: watch::Receiver<bool>,
+    credentials: Option<Arc<Credentials>>,
     fail_tx: oneshot::Sender<()>,
 ) {
     sleep(HEALTH_INITIAL_DELAY).await;
@@ -1105,7 +1141,7 @@ async fn health_loop(
             return;
         }
 
-        let result = timeout(PROBE_TIMEOUT, probe(probe_addr)).await;
+        let result = timeout(PROBE_TIMEOUT, probe(probe_addr, credentials.as_deref())).await;
         let (ok, error) = match result {
             Ok(Ok(())) => (true, None),
             Ok(Err(error)) => (false, Some(error.to_string())),
@@ -1130,13 +1166,29 @@ async fn health_loop(
     }
 }
 
-async fn probe(endpoint: SocketAddr) -> Result<()> {
+async fn probe(endpoint: SocketAddr, credentials: Option<&Credentials>) -> Result<()> {
     let mut stream = TcpStream::connect(endpoint).await?;
-    stream.write_all(&[5, 1, 0]).await?;
-    let mut method = [0u8; 2];
-    stream.read_exact(&mut method).await?;
-    if method != [5, 0] {
+    let method = if credentials.is_some() { 0x02 } else { 0x00 };
+    stream.write_all(&[5, 1, method]).await?;
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await?;
+    if reply != [5, method] {
         bail!("SOCKS5 method was rejected");
+    }
+    if let Some(credentials) = credentials {
+        let mut auth =
+            Vec::with_capacity(3 + credentials.username.len() + credentials.password.len());
+        auth.push(1);
+        auth.push(credentials.username.len() as u8);
+        auth.extend_from_slice(&credentials.username);
+        auth.push(credentials.password.len() as u8);
+        auth.extend_from_slice(&credentials.password);
+        stream.write_all(&auth).await?;
+        let mut status = [0u8; 2];
+        stream.read_exact(&mut status).await?;
+        if status != [1, 0] {
+            bail!("SOCKS5 authentication failed");
+        }
     }
 
     let domain = b"api.ipify.org";

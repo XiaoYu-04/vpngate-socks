@@ -8,7 +8,7 @@
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +31,50 @@ const REPLY_CONNECTION_REFUSED: u8 = 0x05;
 const REPLY_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 const REPLY_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
+#[derive(Clone)]
+pub(crate) struct Credentials {
+    pub(crate) username: Vec<u8>,
+    pub(crate) password: Vec<u8>,
+}
+
+pub(crate) fn load_credentials(path: &Path) -> Result<Credentials> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read auth file {}", path.display()))?;
+    let text = text.trim_end_matches(['\r', '\n']);
+    if text.contains(['\r', '\n']) {
+        return Err(anyhow::anyhow!(
+            "auth file {} must contain exactly one username:password line",
+            path.display()
+        ));
+    }
+    let (username, password) = text.split_once(':').with_context(|| {
+        format!(
+            "auth file {} must contain username:password",
+            path.display()
+        )
+    })?;
+    if username.is_empty() || password.is_empty() {
+        return Err(anyhow::anyhow!(
+            "auth file {} has an empty username or password",
+            path.display()
+        ));
+    }
+    if username.len() > 255 || password.len() > 255 {
+        return Err(anyhow::anyhow!(
+            "auth file {} username/password exceeds 255 bytes",
+            path.display()
+        ));
+    }
+    Ok(Credentials {
+        username: username.as_bytes().to_vec(),
+        password: password.as_bytes().to_vec(),
+    })
+}
+
+pub(crate) fn validate_auth_file(path: &Path) -> Result<()> {
+    load_credentials(path).map(|_| ())
+}
+
 pub struct Agent {
     listener: TcpListener,
     resolver: TokioAsyncResolver,
@@ -38,6 +82,7 @@ pub struct Agent {
     stats_path: Option<PathBuf>,
     udp_listen: Option<SocketAddr>,
     udp_public: Option<SocketAddr>,
+    credentials: Option<Arc<Credentials>>,
 }
 
 impl Agent {
@@ -47,7 +92,13 @@ impl Agent {
         stats_path: Option<PathBuf>,
         udp_listen: Option<SocketAddr>,
         udp_public: Option<SocketAddr>,
+        auth_file: Option<PathBuf>,
     ) -> Result<Self> {
+        let credentials = auth_file
+            .as_deref()
+            .map(load_credentials)
+            .transpose()?
+            .map(Arc::new);
         let config = ResolverConfig::from_parts(
             None,
             Vec::new(),
@@ -65,6 +116,7 @@ impl Agent {
             stats_path,
             udp_listen,
             udp_public,
+            credentials,
         })
     }
 
@@ -95,10 +147,18 @@ impl Agent {
             let stats = self.stats.clone();
             let udp_listen = self.udp_listen;
             let udp_public = self.udp_public;
+            let credentials = self.credentials.clone();
 
             tokio::spawn(async move {
-                if let Err(error) =
-                    handle_client(stream, resolver, stats.clone(), udp_listen, udp_public).await
+                if let Err(error) = handle_client(
+                    stream,
+                    resolver,
+                    stats.clone(),
+                    udp_listen,
+                    udp_public,
+                    credentials,
+                )
+                .await
                 {
                     stats.set_error(&error.to_string());
                     tracing::warn!(%peer, %error, "SOCKS5 client failed");
@@ -114,13 +174,17 @@ async fn handle_client(
     stats: Arc<Stats>,
     udp_listen: Option<SocketAddr>,
     udp_public: Option<SocketAddr>,
+    credentials: Option<Arc<Credentials>>,
 ) -> Result<(), SocksError> {
     let _guard = stats.enter();
     client.set_nodelay(true).map_err(SocksError::io)?;
 
-    timeout(HANDSHAKE_TIMEOUT, read_greeting(&mut client))
-        .await
-        .map_err(|_| SocksError::new(REPLY_GENERAL_FAILURE, "SOCKS5 greeting timed out"))??;
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        read_greeting(&mut client, credentials.as_deref()),
+    )
+    .await
+    .map_err(|_| SocksError::new(REPLY_GENERAL_FAILURE, "SOCKS5 greeting timed out"))??;
 
     let request = match timeout(HANDSHAKE_TIMEOUT, read_request(&mut client)).await {
         Ok(Ok(request)) => request,
@@ -157,7 +221,10 @@ async fn handle_client(
     Ok(())
 }
 
-async fn read_greeting(client: &mut TcpStream) -> Result<(), SocksError> {
+async fn read_greeting(
+    client: &mut TcpStream,
+    credentials: Option<&Credentials>,
+) -> Result<(), SocksError> {
     let mut header = [0u8; 2];
     client
         .read_exact(&mut header)
@@ -184,16 +251,99 @@ async fn read_greeting(client: &mut TcpStream) -> Result<(), SocksError> {
         .await
         .map_err(SocksError::io)?;
 
-    if methods.contains(&0x00) {
-        client.write_all(&[5, 0]).await.map_err(SocksError::io)?;
+    let (required_method, description) = if credentials.is_some() {
+        (0x02, "no username/password auth method offered")
+    } else {
+        (0x00, "no supported auth method")
+    };
+    if !methods.contains(&required_method) {
+        client.write_all(&[5, 0xFF]).await.map_err(SocksError::io)?;
+        return Err(SocksError::new(REPLY_GENERAL_FAILURE, description));
+    }
+    client
+        .write_all(&[5, required_method])
+        .await
+        .map_err(SocksError::io)?;
+
+    if let Some(credentials) = credentials {
+        authenticate(client, credentials).await?;
+    }
+    Ok(())
+}
+
+async fn authenticate(client: &mut TcpStream, credentials: &Credentials) -> Result<(), SocksError> {
+    let mut header = [0u8; 2];
+    client
+        .read_exact(&mut header)
+        .await
+        .map_err(SocksError::io)?;
+    if header[0] != 1 {
+        let _ = client.write_all(&[1, 1]).await;
+        return Err(SocksError::new(
+            REPLY_GENERAL_FAILURE,
+            "unsupported RFC1929 auth version",
+        ));
+    }
+
+    let username_length = header[1] as usize;
+    if username_length == 0 {
+        let _ = client.write_all(&[1, 1]).await;
+        return Err(SocksError::new(
+            REPLY_GENERAL_FAILURE,
+            "empty RFC1929 username",
+        ));
+    }
+    let mut username = vec![0u8; username_length];
+    client
+        .read_exact(&mut username)
+        .await
+        .map_err(SocksError::io)?;
+
+    let mut password_length = [0u8; 1];
+    client
+        .read_exact(&mut password_length)
+        .await
+        .map_err(SocksError::io)?;
+    let password_length = password_length[0] as usize;
+    if password_length == 0 {
+        let _ = client.write_all(&[1, 1]).await;
+        return Err(SocksError::new(
+            REPLY_GENERAL_FAILURE,
+            "empty RFC1929 password",
+        ));
+    }
+    let mut password = vec![0u8; password_length];
+    client
+        .read_exact(&mut password)
+        .await
+        .map_err(SocksError::io)?;
+
+    let username_ok = constant_time_eq(&username, &credentials.username);
+    let password_ok = constant_time_eq(&password, &credentials.password);
+    let ok = username_ok & password_ok;
+    client
+        .write_all(&[1, if ok { 0 } else { 1 }])
+        .await
+        .map_err(SocksError::io)?;
+    if ok {
         Ok(())
     } else {
-        client.write_all(&[5, 0xFF]).await.map_err(SocksError::io)?;
         Err(SocksError::new(
             REPLY_GENERAL_FAILURE,
-            "no supported auth method",
+            "RFC1929 authentication failed",
         ))
     }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
 }
 
 async fn read_request(client: &mut TcpStream) -> Result<Request, SocksError> {
@@ -644,12 +794,21 @@ mod tests {
         udp_listen: Option<SocketAddr>,
         udp_public: Option<SocketAddr>,
     ) -> SocketAddr {
+        start_agent_with_options(udp_listen, udp_public, None).await
+    }
+
+    async fn start_agent_with_options(
+        udp_listen: Option<SocketAddr>,
+        udp_public: Option<SocketAddr>,
+        auth_file: Option<PathBuf>,
+    ) -> SocketAddr {
         let agent = Agent::bind(
             "127.0.0.1:0".parse().unwrap(),
             "1.1.1.1".parse().unwrap(),
             None,
             udp_listen,
             udp_public,
+            auth_file,
         )
         .await
         .unwrap();
@@ -658,6 +817,18 @@ mod tests {
             let _ = agent.run().await;
         });
         address
+    }
+
+    static AUTH_FILE_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn write_auth_file(username: &str, password: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vpngate-socks-auth-{}-{}.txt",
+            std::process::id(),
+            AUTH_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, format!("{username}:{password}\n")).unwrap();
+        path
     }
 
     async fn spawn_udp_echo() -> SocketAddr {
@@ -812,5 +983,59 @@ mod tests {
         let mut reply = [0u8; 2];
         client.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply, [5, 0xFF]);
+    }
+
+    #[tokio::test]
+    async fn requires_rfc1929_credentials() {
+        let echo = spawn_echo().await;
+        let auth_file = write_auth_file("alice", "s3:cret");
+        let agent = start_agent_with_options(None, None, Some(auth_file.clone())).await;
+
+        let mut no_auth = TcpStream::connect(agent).await.unwrap();
+        no_auth.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0u8; 2];
+        no_auth.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0xFF]);
+        drop(no_auth);
+
+        let mut client = TcpStream::connect(agent).await.unwrap();
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 2]);
+        let auth = [
+            1, 5, b'a', b'l', b'i', b'c', b'e', 7, b's', b'3', b':', b'c', b'r', b'e', b't',
+        ];
+        client.write_all(&auth).await.unwrap();
+        let mut status = [0u8; 2];
+        client.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [1, 0]);
+
+        let mut request = vec![5, 1, 0, 1];
+        match echo.ip() {
+            IpAddr::V4(ip) => request.extend(ip.octets()),
+            IpAddr::V6(ip) => request.extend(ip.octets()),
+        }
+        request.extend(echo.port().to_be_bytes());
+        client.write_all(&request).await.unwrap();
+        assert_eq!(read_reply(&mut client).await, REPLY_SUCCESS);
+        client.write_all(b"auth").await.unwrap();
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"auth");
+
+        let mut wrong = TcpStream::connect(agent).await.unwrap();
+        wrong.write_all(&[5, 1, 2]).await.unwrap();
+        wrong.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 2]);
+        let bad = [
+            1, 5, b'a', b'l', b'i', b'c', b'e', 7, b'w', b'r', b'o', b'n', b'g', b'!', b'!',
+        ];
+        wrong.write_all(&bad).await.unwrap();
+        wrong.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [1, 1]);
+
+        drop(client);
+        drop(wrong);
+        let _ = std::fs::remove_file(auth_file);
     }
 }

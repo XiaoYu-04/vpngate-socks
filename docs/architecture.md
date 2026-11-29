@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE 已实现。EWMA 评分、出口 IP 告警、SOCKS5 认证和 PAC 待做。
+本文描述 M0/M1 已实现的部分、M2 控制面（核心完成）和 M3 的进行中设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE 和 RFC1929 已实现。EWMA 评分、出口 IP 告警、API 认证和 PAC 待做。
 
 ## 目标与非目标
 
@@ -17,7 +17,7 @@ v1 非目标：
 - 纯 Rust 重写 OpenVPN。
 - WireGuard（VPN Gate 不提供）。
 - macOS/Windows。
-- 预热门节点、IPv6 UDP、SOCKS5 认证、GUI、商业多租户。
+- 预热门节点、IPv6 UDP、HTTP API 认证、GUI、商业多租户。
 - 把公共节点当匿名或可信出口。
 
 ## 关键决策
@@ -26,14 +26,14 @@ v1 非目标：
 |---|---|---|
 | 隧道实现 | 系统 `openvpn` 2.6+ 子进程（实测 2.7.0） | VPN Gate 只提供 OpenVPN/L2TP/SSTP；Rust 无成熟 OpenVPN 客户端 |
 | 隔离 | 每隧道一个 netns + veth | 断线即无默认路由；DNS 在 ns 内解析，不泄漏 |
-| 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT + UDP ASSOCIATE | 每 ns 一个进程，控制 DNS/错误/指标 |
+| 数据面 | `vpngate-socks agent`，SOCKS5 CONNECT + UDP ASSOCIATE + RFC1929 | 每 ns 一个进程，控制 DNS/错误/指标 |
 | 入口 | 默认 `127.0.0.1:2000N` 薄 relay（TCP + UDP） | 兼容只认 `localhost:port` 的工具；直连地址保留 |
 | 控制面 | M1 `tunnel up` 前台；M2 `serve` + axum（进行中） | M2 已有 CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs；8 并发已验收 |
 | DNS | hickory-resolver + OpenVPN pushed DNS | 查询走 tun，不碰宿主 resolver |
 | 进程事件 | OpenVPN management unix socket | `CONNECTED` 是权威信号；字节数采集待做 |
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发，不预热 | 先验证稳定性；M2 按需创建，TTL/LRU 回收 |
-| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；无认证 | UDP 已实现；RFC1929/PAC 后置 |
+| 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929 | UDP/认证已实现；PAC 后置 |
 
 ## M0：节点目录
 
@@ -121,9 +121,11 @@ flowchart LR
   CTL -.->|"netns / 进程 / 路由"| A
 ```
 
-M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP 数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在。
+M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中的 relay、agent、netns 和 openvpn。UDP 关联只在 TCP `CMD=3` 期间存在；RFC1929 在建链前完成。
 
-## M3：UDP ASSOCIATE（IPv4，已实现）
+## M3：UDP ASSOCIATE 与 RFC1929（已实现）
+
+### UDP ASSOCIATE
 
 - 控制面：客户端在 TCP SOCKS5 连接发 `CMD=3`；agent 在 ns 内 bind `10.200.N.2:1081`，回复 `BND=127.0.0.1:2000N`。
 - 数据面：host relay 在 `127.0.0.1:2000N/UDP` 收客户端带 SOCKS5 UDP 头的报文，用绑 `10.200.N.1` 的 socket 转发到 agent `10.200.N.2:1081`。
@@ -131,7 +133,17 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP 数据面共用图中的 rela
 - 目标响应按源地址封装回客户端；host relay 记住最近 UDP 客户端并回发。UDP 客户端报文也更新 LRU activity。
 - TCP 控制连接关闭 → association 退出，固定 UDP 端口释放。
 
-已实测：同一 association 访问本机 echo、pushed DNS、`1.1.1.1:53`、`8.8.8.8:53` 均收到响应。限制：IPv4 only、`FRAG=0`、每个隧道同一时间一个 UDP association、无认证。
+已实测：同一 association 访问本机 echo、pushed DNS、`1.1.1.1:53`、`8.8.8.8:53` 均收到响应。限制：IPv4 only、`FRAG=0`、每个隧道同一时间一个 UDP association。
+
+### RFC1929
+
+- credentials 文件格式：单行 `username:password`，UTF-8，各字段 1..255 字节；密码可含冒号，`serve`/`tunnel up` 通过 `--auth-file` 或 `VPNGATE_SOCKS_AUTH_FILE` 启用。
+- agent 只提供/接受 method `0x02`；客户端未提供用户名密码方法时返回 `0xFF`，密码错误返回 RFC1929 `[1,1]`，不回退无认证。
+- 用户名和密码做常量时间比较，错误日志不包含凭据。
+- `serve` 启动时加载 credential，并把同一文件路径传给新 agent；健康探测也先完成 RFC1929，避免启用认证后误判节点不健康。
+- HTTP API 仍未认证；只 bind `127.0.0.1`。
+
+已实测：无认证客户端被拒绝、错误密码返回 `[1,1]`、正确密码完成 TCP CONNECT 和 UDP DNS、`/metrics` 探测 2 次失败 0 次。
 
 ## 地址与端口规划
 
@@ -220,12 +232,12 @@ GET    /v1/tunnels/{id}/logs?limit=200
 ### `vpngate-socks agent`（M1，已实现）
 
 - 在 ns 内运行，监听 TCP `10.200.N.2:1080`；UDP ASSOCIATE 期间 bind UDP `1081`。
-- 手写 SOCKS5：greeting / CONNECT / UDP ASSOCIATE / reply；无认证。
+- 手写 SOCKS5：greeting / CONNECT / UDP ASSOCIATE / reply；可选 RFC1929 用户名密码认证。
 - CONNECT 支持 ATYP=domain（socks5h）、IPv4、IPv6；UDP 只支持 IPv4 目标。
 - 域名用 hickory-resolver，显式 nameserver，查询从 ns 走 tun；优先 IPv4。
 - UDP 关联解析 `FRAG=0` 的 SOCKS5 UDP 头，目标 socket 绑 `0.0.0.0:0`，按源地址封装响应。
 - 通过 `/run/vpngate-socks/t/N/agent.sock` 上报活跃连接数和最后错误。
-- 当前不校验来源；来源白名单/认证属于 M3 后续。
+- 不校验客户端来源；RFC1929 是可选认证，HTTP API 认证仍待做。
 
 ### relay（M1，已实现）
 
@@ -323,7 +335,7 @@ M2 已实现按 `country`/`proto` 从缓存选节点、每 10 秒健康探测、
 ## 限制
 
 - M1：一个前台隧道；M2：最多 8 个并发，slot 1..254。
-- 支持 SOCKS5 CONNECT（TCP）和 IPv4 UDP ASSOCIATE；无认证。
+- 支持 SOCKS5 CONNECT（TCP）、IPv4 UDP ASSOCIATE 和可选 RFC1929；HTTP API 无认证。
 - UDP 不支持 `FRAG!=0`、IPv6 目标；每个隧道同一时间一个 UDP association。
 - 无预热；首次连接延迟高。
 - 8 并发已实测；启动对账只覆盖 `vg*`/运行目录/已知 cmdline，未知残留需手工清理。
