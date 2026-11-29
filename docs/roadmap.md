@@ -102,7 +102,7 @@ M2 当前验收：
 - [x] EWMA 节点评分：探测成功/失败更新进程内分数，`country` 选择/replacement 优先高分
 - [x] 可选 API bearer token：`--api-token-file`，保护除 `/v1/pac` 外的 `/v1/*`；已实测 401/200 与面板 token
 - [x] 每隧道流量计数：tun0 rx/tx 经 agent 上报，API + Prometheus + 面板；已实测下载 200000 字节
-- [x] Web 管理：中文 dashboard，创建隧道（country/node、proto、TTL、slot）与确认删除，复用 API token；已实测带 token 创建/删除
+- [x] Web 管理：中文 dashboard、VPN Gate 节点列表（国家/协议/排序/数量筛选、选用）、创建隧道（country/node、proto、TTL、slot）与确认删除，复用 API token；已实测列表筛选、选用和带 token 创建/删除
 
 ## v1 非目标
 
