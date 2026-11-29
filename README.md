@@ -193,7 +193,7 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。`New tunnel` 表单支持按国家或精确节点 ID 创建（可选协议、TTL、slot），每行有 `Delete` 按钮；写操作走同一套 `/v1` API 和 token。配置 API token 后，页面在 401 时弹窗索取 token，存放在 `sessionStorage`（不落盘）；顶部 `Token` 按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。界面为中文，页面内嵌 HTML/CSS/JS，无外部资源，每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，显示状态/计数、隧道端口/出口 IP/RX/TX/TTL/错误和最近告警。“新建隧道”表单支持按国家或精确节点 ID 创建（可选协议、TTL、slot），每行有“删除”按钮；写操作走同一套 `/v1` API 和 token。配置 API token 后，页面在 401 时弹窗索取令牌，存放在 `sessionStorage`（不落盘）；顶部“令牌”按钮可替换/清除。面板 HTML 本身公开，数据请求受 API token 保护。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽、出口 IP 变化和 `exit_ip_mismatch`。健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测到出口 IP 时若与节点 IP 不同，发 `exit_ip_mismatch`（warning），提示节点侧可能是 NAT，不判失败；后续变化发 `exit_ip_changed`。HTTP 探测失败会回退到 443 CONNECT 健康检查。
 

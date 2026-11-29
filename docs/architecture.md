@@ -156,7 +156,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 客户端发送 `Authorization: Bearer <token>`；缺失/错误返回 401 JSON `{"error":"missing or invalid API token"}` 和 `WWW-Authenticate: Bearer`。
 - token 比较使用常量时间实现；token 只在启动时加载，轮换需重启。
 - systemd 服务用户读取 `root:vpngate-socks 0640` 文件；手动 root 前台可用 `0600`。API token 与 SOCKS5 RFC1929 credentials 独立。
-- dashboard 在 401 时弹窗索取 token，存 `sessionStorage`（不落盘），顶部 `Token` 按钮可替换/清除。
+- dashboard 在 401 时弹窗索取令牌，存 `sessionStorage`（不落盘），顶部“令牌”按钮可替换/清除。
 - 已实测：无 token 401、带 token 200/创建/删除/日志成功；`/healthz`/`/metrics`/`/dashboard` 200；`/v1/pac` 未配置时 409（未被 401 拦截）；带 token 面板加载隧道和告警。
 
 ### PAC
@@ -178,10 +178,10 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 
 ### Web 管理与指标面板
 
-- `GET /dashboard` 返回 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
+- `GET /dashboard` 返回中文 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
 - 页面无 CDN/外部 JS/CSS；每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，解析 Prometheus 文本并更新卡片与隧道表。
 - 展示 running/starting/stopping、黑名单、created/deleted/evicted/expired/replacements/probes/failures，以及端口、TTL、最后探测/使用和最近错误。
-- 面板可管理：`New tunnel` 表单按国家或节点 ID 创建（可选协议/TTL/slot），每行 `Delete` 确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，token 存 `sessionStorage`，`Token` 按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
+- 面板可管理：“新建隧道”表单按国家或节点 ID 创建（可选协议/TTL/slot），每行“删除”确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，令牌存 `sessionStorage`，“令牌”按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
 
 ### 告警与出口 IP
 
