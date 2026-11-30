@@ -6,7 +6,7 @@
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
 - **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
-- **M4（住宅网关）**：启动时抓取全量节点，后台最多 6 个并发、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个本地 SOCKS 端口（`127.0.0.1:31000..31253`），首次连接才启动对应隧道，最多 8 个活跃，LRU 驱逐。支持 v2rayN Base64 聚合订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
+- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个本地 SOCKS 端口（`127.0.0.1:31000..31253`），首次连接才启动对应隧道，最多 8 个活跃，LRU 驱逐。支持 v2rayN Base64 聚合订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
 
 ## 状态
 
@@ -152,6 +152,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 |---|---|
 | `--listen ADDR` | 默认 `127.0.0.1:8080` |
 | `--max-tunnels N` | 1..8，默认 8 |
+| `--scan-concurrency N` | 住宅扫描并发，默认 6，1..8 且不超过 max-tunnels；也可用 `VPNGATE_SOCKS_SCAN_CONCURRENCY` |
 | `--auth-file PATH` | 可选 RFC1929 credentials；也可用 `VPNGATE_SOCKS_AUTH_FILE` |
 | `--pac-file PATH` | 可选 PAC 规则 JSON；也可用 `VPNGATE_SOCKS_PAC_FILE` |
 | `--prewarm N` | 启动后预热 top-N 国家，默认 0；可用 `VPNGATE_SOCKS_PREWARM` |
@@ -174,6 +175,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 | `GET /v1/residential` | 住宅节点 + 检测结果 + 分配端口；只返回通过住宅检测且在缓存中的节点 |
 | `GET /v1/scan/status` | 后台住宅扫描状态/进度 |
 | `POST /v1/scan` | 立即启动一次抓取 + 住宅扫描（异步） |
+| `POST /v1/scan/concurrency` | 设置扫描并发数，body `{"value":1..8}`；下一轮扫描生效 |
 | `GET /v1/subscription` | 全部住宅节点的 Base64 SOCKS 聚合订阅（v2rayN 可直接导入） |
 | `GET /v1/nodes/{id}/subscription` | 单节点 SOCKS 分享链接（`text/plain`） |
 | `GET /v1/nodes/{id}/latency` | 到节点 IP:端口的 TCP 连接耗时（返回 `latency_ms` 或 `error`） |
@@ -227,7 +229,7 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。新面板只保留住宅节点池：扫描进度、住宅节点数、活跃隧道数、聚合订阅 URL、节点表（国家/IP、出口 IP、ASN/组织、欺诈分、本地端口、延迟）、“测延迟”（只测速，不自动改变顺序）、排序下拉框（默认/延迟/国家/欺诈分/选中的优先）、“复制选中”和单行“复制单节点”；UDP 节点标记为 UDP；测延迟时发送 OpenVPN 控制硬重置报文并计算响应 RTT，TCP 节点仍用 TCP 握手。页面每 4 秒刷新扫描状态、每 15 秒刷新住宅列表；不再展示原始节点 CRUD 或隧道管理表单。输入框中的订阅 URL 可直接导入 v2rayN；首次连接某个端口时服务才启动对应隧道，客户端需等待建链。启用 API token 时订阅/列表接口同样受保护；此时可在面板点击“复制订阅内容”后手动导入，或仅在本机无 token 部署使用 URL。
+控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。新面板只保留住宅节点池：扫描进度、住宅节点数、活跃隧道数、聚合订阅 URL、节点表（国家/IP、出口 IP、ASN/组织、欺诈分、本地端口、延迟）、扫描并发选择框（面板修改当前进程生效，重启回 CLI/env 默认）、“测延迟”（只测速，不自动改变顺序）、排序下拉框（默认/延迟/国家/欺诈分/选中的优先）、“复制选中”和单行“复制单节点”；UDP 节点标记为 UDP；测延迟时发送 OpenVPN 控制硬重置报文并计算响应 RTT，TCP 节点仍用 TCP 握手。页面每 4 秒刷新扫描状态、每 15 秒刷新住宅列表；不再展示原始节点 CRUD 或隧道管理表单。输入框中的订阅 URL 可直接导入 v2rayN；首次连接某个端口时服务才启动对应隧道，客户端需等待建链。启用 API token 时订阅/列表接口同样受保护；此时可在面板点击“复制订阅内容”后手动导入，或仅在本机无 token 部署使用 URL。
 
 住宅网关：`GET /v1/residential` 从 `node_checks` 读取最近一轮扫描，过滤 `residential=1`；同一 IP 的多个节点只保留一个。端口映射持久化在 `gateway_ports`，首次扫描/新节点自动分配 31000..31253；启动时 `serve` 为整个端口段建立本地 listener，但只在有端口映射时工作。`GET /v1/subscription` 返回 Base64 编码的 `socks://127.0.0.1:<port>#<country>-<ip>` 列表，v2rayN 一次导入全部住宅节点。首次使用端口时，控制面用该节点创建普通隧道（最多 8 个，LRU 驱逐），再双向转发到隧道的 SOCKS5 relay；隧道 TTL 默认 3600 秒，网关连接会刷新 LRU。
 

@@ -181,7 +181,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 ### 住宅网关与面板（M4）
 
 - SQLite schema v2 新增 `node_checks`（最近检测结果）和 `gateway_ports`（节点到本地端口的稳定映射）；`nodes`/`node_configs` 仍由抓取事务替换。`node_checks` 不随 `nodes` 删除，扫描期间可继续展示上一轮结果。
-- `scan_loop` 在服务启动后立即执行一轮，之后每 24 小时；`POST /v1/scan` 可手动触发。扫描先抓取全量 VPN Gate 节点并替换目录，读取每个节点，最多 6 个并发创建临时隧道（`evict=false`；并发数不超过 `max_tunnels`）、经 SOCKS5 请求 `https://my.ippure.com/v1/info`、保存 `node_checks`，再停止临时隧道。完成前旧检测结果仍保留；`GET /v1/scan/status` 暴露 phase/total/completed/current/residential。
+- `scan_loop` 在服务启动后立即执行一轮，之后每 24 小时；`POST /v1/scan` 可手动触发。扫描先抓取全量 VPN Gate 节点并替换目录，读取每个节点，默认 6 个并发（可通过 `--scan-concurrency`/`VPNGATE_SOCKS_SCAN_CONCURRENCY` 或 `POST /v1/scan/concurrency` 调整；并发数不超过 `max_tunnels`）创建临时隧道（`evict=false`）、经 SOCKS5 请求 `https://my.ippure.com/v1/info`、保存 `node_checks`，再停止临时隧道。完成前旧检测结果仍保留；`GET /v1/scan/status` 暴露 phase/total/completed/current/residential。
 - 检测成功时 `residential = isResidential`，保存出口 IP、国家、ASN、组织、欺诈分；失败记录 `reachable=false` 和错误。控制台只从 `/v1/residential` 读取 `residential=1` 且仍在 `nodes` 中的行，并按 IP 去重。
 - `gateway_ports` 为每个住宅节点分配 `31000..31253` 的稳定端口；启动/扫描中/扫描结束都会刷新映射。`serve` 在启动时绑定整个端口段（127.0.0.1），每个 listener 按当前端口映射查节点。
 - 首次有客户端连到某端口时，`gateway_endpoint` 在 `create_lock` 下复用该节点 running 隧道或创建新隧道（TTL 3600，容量满时 LRU 驱逐），客户端字节被双向转发到隧道的 SOCKS5 relay。一次导入 62 个节点不会预先启动 62 条隧道。

@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
         Command::Serve {
             listen,
             max_tunnels,
+            scan_concurrency,
             auth_file,
             pac_file,
             prewarm,
@@ -104,6 +105,7 @@ async fn main() -> Result<()> {
                 db_path.as_path(),
                 listen,
                 max_tunnels,
+                scan_concurrency,
                 auth_file,
                 pac_file,
                 prewarm,

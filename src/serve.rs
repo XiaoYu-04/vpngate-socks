@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,7 +52,6 @@ const BLACKLIST_TTL_SECS: i64 = 600;
 const GATEWAY_PORT_START: u16 = 31_000;
 const GATEWAY_PORT_COUNT: u16 = 254;
 const SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-const SCAN_CONCURRENCY: usize = 6;
 const RESIDENTIAL_PROBE_URL: &str = "https://my.ippure.com/v1/info";
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
@@ -63,6 +62,7 @@ pub async fn run(
     db_path: &Path,
     listen: SocketAddr,
     max_tunnels: usize,
+    scan_concurrency: usize,
     auth_file: Option<PathBuf>,
     pac_file: Option<PathBuf>,
     prewarm_count: usize,
@@ -74,6 +74,10 @@ pub async fn run(
     if !(1..=8).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 8");
     }
+    if !(1..=8).contains(&scan_concurrency) {
+        bail!("scan_concurrency must be between 1 and 8");
+    }
+    let scan_concurrency = scan_concurrency.min(max_tunnels);
     if prewarm_count > max_tunnels {
         bail!("prewarm must not exceed max_tunnels");
     }
@@ -119,8 +123,14 @@ pub async fn run(
         api_token,
         scan: Arc::new(ScanStore::default()),
         scan_lock: Arc::new(AsyncMutex::new(())),
+        scan_concurrency: Arc::new(AtomicUsize::new(scan_concurrency)),
         gateway_ports: Arc::new(Mutex::new(HashMap::new())),
     };
+    {
+        let mut status = state.scan.lock();
+        status.concurrency = scan_concurrency;
+        status.max_tunnels = max_tunnels;
+    }
     if let Err(error) = refresh_gateway_ports(&state).await {
         tracing::warn!(%error, "gateway port assignment failed");
     }
@@ -266,6 +276,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/residential", get(residential_nodes))
         .route("/v1/scan/status", get(scan_status))
         .route("/v1/scan", post(trigger_scan))
+        .route("/v1/scan/concurrency", post(set_scan_concurrency))
         .route("/v1/nodes", get(nodes))
         .route("/v1/nodes/fetch", post(refresh_nodes))
         .route("/v1/nodes/{id}/subscription", get(node_subscription))
@@ -289,6 +300,7 @@ struct AppState {
     api_token: Option<Arc<str>>,
     scan: Arc<ScanStore>,
     scan_lock: Arc<AsyncMutex<()>>,
+    scan_concurrency: Arc<AtomicUsize>,
     gateway_ports: Arc<Mutex<HashMap<u16, String>>>,
 }
 
@@ -299,6 +311,8 @@ struct ScanStatus {
     total: usize,
     completed: usize,
     residential: usize,
+    concurrency: usize,
+    max_tunnels: usize,
     current: Option<String>,
     last_run_at: Option<i64>,
     last_error: Option<String>,
@@ -312,6 +326,8 @@ impl Default for ScanStatus {
             total: 0,
             completed: 0,
             residential: 0,
+            concurrency: 6,
+            max_tunnels: 8,
             current: None,
             last_run_at: None,
             last_error: None,
@@ -676,6 +692,32 @@ async fn scan_status(State(state): State<AppState>) -> Json<ScanStatus> {
     Json(state.scan.snapshot())
 }
 
+#[derive(Debug, Deserialize)]
+struct ScanConcurrencyRequest {
+    value: usize,
+}
+
+async fn set_scan_concurrency(
+    State(state): State<AppState>,
+    Json(request): Json<ScanConcurrencyRequest>,
+) -> Result<Json<ScanStatus>, ApiError> {
+    let max_tunnels = state.manager.max_tunnels;
+    if !(1..=max_tunnels.min(8)).contains(&request.value) {
+        return Err(ApiError::bad_request(format!(
+            "scan concurrency must be between 1 and {}",
+            max_tunnels.min(8)
+        )));
+    }
+    state
+        .scan_concurrency
+        .store(request.value, Ordering::Relaxed);
+    {
+        let mut status = state.scan.lock();
+        status.concurrency = request.value;
+    }
+    Ok(Json(state.scan.snapshot()))
+}
+
 async fn trigger_scan(State(state): State<AppState>) -> Json<ScanStatus> {
     if !state.scan.lock().running {
         let task_state = state.clone();
@@ -740,7 +782,10 @@ async fn run_scan_inner(state: &AppState) -> Result<()> {
         tracing::warn!(%error, "gateway refresh after fetch failed");
     }
 
-    let concurrency = state.manager.max_tunnels.clamp(1, SCAN_CONCURRENCY);
+    let concurrency = state
+        .scan_concurrency
+        .load(Ordering::Relaxed)
+        .clamp(1, state.manager.max_tunnels);
     {
         let mut status = state.scan.lock();
         status.phase = "verifying";

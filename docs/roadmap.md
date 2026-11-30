@@ -108,7 +108,7 @@ M2 当前验收：
 
 - [x] 启动时抓取全量 VPN Gate 节点；每 24 小时自动扫描，`POST /v1/scan` 手动触发
 - [x] 经真实隧道访问 `my.ippure.com`，只保留 `isResidential=true`；结果写 SQLite `node_checks`
-- [x] 扫描期间保留上一轮结果；`/v1/scan/status` 暴露进度
+- [x] 扫描期间保留上一轮结果；`/v1/scan/status` 暴露进度；并发可通过 CLI/env 或面板调整
 - [x] 住宅节点按 IP 去重；`/v1/residential` 返回出口 IP、ASN、组织、欺诈分和本地端口
 - [x] `gateway_ports` 持久化 31000..31253 稳定端口；绑定整个端口段，无映射端口关闭
 - [x] 首次连接按需建隧道（最多 8 个，LRU 驱逐），TCP 双向转发到隧道 SOCKS5；TTL 3600

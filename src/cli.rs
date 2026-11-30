@@ -45,6 +45,15 @@ pub enum Command {
         #[arg(long, default_value_t = 8, value_name = "N")]
         max_tunnels: usize,
 
+        /// Concurrent residential checks per scan (1..=8, capped by max-tunnels)
+        #[arg(
+            long,
+            default_value_t = 6,
+            env = "VPNGATE_SOCKS_SCAN_CONCURRENCY",
+            value_name = "N"
+        )]
+        scan_concurrency: usize,
+
         /// Optional RFC1929 credentials file (username:password)
         #[arg(long, env = "VPNGATE_SOCKS_AUTH_FILE", value_name = "PATH")]
         auth_file: Option<PathBuf>,
