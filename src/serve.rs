@@ -22,7 +22,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -484,13 +484,6 @@ async fn node_latency(
     .map_err(ApiError::join)?
     .map_err(ApiError::internal)?;
     let node = node.ok_or_else(|| ApiError::not_found(format!("node {id} not found")))?;
-    if node.config.proto.as_deref() == Some("udp") {
-        return Ok(Json(NodeLatency {
-            node_id: id,
-            latency_ms: None,
-            error: Some("UDP 节点不支持 TCP 连接测试".to_owned()),
-        }));
-    }
     let ip: IpAddr = node
         .meta
         .ip
@@ -501,25 +494,74 @@ async fn node_latency(
         .remote_port
         .ok_or_else(|| ApiError::bad_request(format!("node {id} has no remote port")))?;
 
-    let started = Instant::now();
-    let result = timeout(
-        Duration::from_secs(2),
-        TcpStream::connect(SocketAddr::new(ip, port)),
-    )
-    .await;
-    let (latency_ms, error) = match result {
-        Ok(Ok(stream)) => {
-            drop(stream);
-            (Some(started.elapsed().as_secs_f64() * 1000.0), None)
+    let (latency_ms, error) = if node.config.proto.as_deref() == Some("udp") {
+        probe_udp_latency(ip, port).await
+    } else {
+        let started = Instant::now();
+        match timeout(
+            Duration::from_secs(2),
+            TcpStream::connect(SocketAddr::new(ip, port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                (Some(started.elapsed().as_secs_f64() * 1000.0), None)
+            }
+            Ok(Err(error)) => (None, Some(error.to_string())),
+            Err(_) => (None, Some("connection timed out".to_owned())),
         }
-        Ok(Err(error)) => (None, Some(error.to_string())),
-        Err(_) => (None, Some("connection timed out".to_owned())),
     };
     Ok(Json(NodeLatency {
         node_id: id,
         latency_ms,
         error,
     }))
+}
+
+/// UDP nodes have no TCP listener by design. Probe the OpenVPN control channel
+/// with a hard-reset packet and measure the server's reset response. VPN Gate
+/// configs do not use tls-auth/tls-crypt, so the reset is answered directly.
+async fn probe_udp_latency(ip: IpAddr, port: u16) -> (Option<f64>, Option<String>) {
+    let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let socket = match UdpSocket::bind(bind).await {
+        Ok(socket) => socket,
+        Err(error) => return (None, Some(error.to_string())),
+    };
+    if let Err(error) = socket.connect(SocketAddr::new(ip, port)).await {
+        return (None, Some(error.to_string()));
+    }
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos() as u64)
+        .unwrap_or(0);
+    let packet = openvpn_hard_reset_packet(seed);
+    let started = Instant::now();
+    if let Err(error) = socket.send(&packet).await {
+        return (None, Some(error.to_string()));
+    }
+    let mut buffer = [0u8; 256];
+    match timeout(Duration::from_secs(2), socket.recv(&mut buffer)).await {
+        Ok(Ok(length)) if openvpn_hard_reset_reply(&buffer[..length]) => {
+            (Some(started.elapsed().as_secs_f64() * 1000.0), None)
+        }
+        Ok(Ok(_)) => (None, Some("unexpected UDP response".to_owned())),
+        Ok(Err(error)) => (None, Some(error.to_string())),
+        Err(_) => (None, Some("UDP probe timed out".to_owned())),
+    }
+}
+
+fn openvpn_hard_reset_packet(session_id: u64) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(14);
+    packet.push(7 << 3); // P_CONTROL_HARD_RESET_CLIENT_V2, key id 0
+    packet.extend_from_slice(&session_id.to_be_bytes());
+    packet.extend_from_slice(&0u32.to_be_bytes());
+    packet.push(0); // empty ACK array
+    packet
+}
+
+fn openvpn_hard_reset_reply(packet: &[u8]) -> bool {
+    packet.len() >= 14 && matches!(packet[0] >> 3, 2 | 8)
 }
 
 #[derive(Debug, Serialize)]
@@ -2725,6 +2767,23 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_and_checks_openvpn_hard_reset_probe_packets() {
+        let packet = openvpn_hard_reset_packet(0x0102_0304_0506_0708);
+        assert_eq!(packet.len(), 14);
+        assert_eq!(packet[0] >> 3, 7);
+        assert_eq!(&packet[1..9], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&packet[9..13], &[0, 0, 0, 0]);
+        assert_eq!(packet[13], 0);
+
+        let mut reply = packet.clone();
+        reply[0] = 8 << 3;
+        assert!(openvpn_hard_reset_reply(&reply));
+        assert!(!openvpn_hard_reset_reply(&reply[..13]));
+        reply[0] = 1 << 3;
+        assert!(!openvpn_hard_reset_reply(&reply));
+    }
 
     #[test]
     fn chooses_the_least_recently_used_tunnel() {
