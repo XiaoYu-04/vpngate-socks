@@ -399,7 +399,7 @@ http://127.0.0.1:8080/dashboard
 
 - `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
 - 启动后立即在后台抓取全量节点并逐个经真实隧道访问 `https://my.ippure.com/v1/info`；只把 `isResidential=true` 的节点写入 `node_checks`。之后每 24 小时自动扫描；面板“立即扫描”调用 `POST /v1/scan`，扫描期间保留上一轮住宅列表。
-- `/v1/residential` 返回住宅节点、出口 IP、ASN/组织、欺诈分、检测时间和本地端口；同一 IP 只保留一行。节点表支持“测延迟并排序”（服务端到节点 IP:端口的 TCP 握手）、勾选和“复制选中”、单行“复制单节点”。UDP 节点会标记为 UDP，“测延迟”发送 OpenVPN 控制硬重置报文并测量响应 RTT；这不是 ICMP，也不影响它作为 OpenVPN UDP 节点经网关代理。
+- `/v1/residential` 返回住宅节点、出口 IP、ASN/组织、欺诈分、检测时间和本地端口；同一 IP 只保留一行。节点表支持独立“测延迟”（TCP 握手或 UDP OpenVPN 控制报文 RTT；只测速，不自动改排序）、排序下拉框（默认/延迟升降序/国家/欺诈分/选中的优先）、勾选和“复制选中”、单行“复制单节点”。UDP 节点会标记为 UDP，“测延迟”发送 OpenVPN 控制硬重置报文并测量响应 RTT；这不是 ICMP，也不影响它作为 OpenVPN UDP 节点经网关代理。
 - 每个住宅节点固定分配 `127.0.0.1:31000..31253` 的端口；端口映射存 SQLite `gateway_ports`，重启保持稳定。`serve` 启动时绑定整个端口段，但没有映射的端口直接关闭。
 - 面板订阅 URL 为 `http://127.0.0.1:8080/v1/subscription`，返回 Base64 编码的 `socks://127.0.0.1:<port>#<country>-<ip>` 列表，v2rayN 可一次导入全部住宅节点。注意：网关端口默认只 bind `127.0.0.1`；v2rayN 在另一台机器时需要把 31000–31253 转发到本机，或让 v2rayN 与 service 同机。当前没有把无认证 SOCKS 端口暴露到 LAN/公网；单节点链接来自 `/v1/nodes/{id}/subscription`。导入本身不建隧道；首次连接某端口时控制面才创建该节点隧道（最多 8 个，容量满 LRU 驱逐），再把它当普通 SOCKS5 转发。首次连接可能需要数秒到数十秒。
 - 页面每 4 秒刷新 `/v1/scan/status`，每 15 秒刷新住宅列表，每 10 秒统计 `/v1/tunnels` 的 running 数量；不再有节点 CRUD、隧道创建/删除或告警面板。

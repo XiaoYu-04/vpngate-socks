@@ -121,6 +121,8 @@
     .table-head h2 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
     .table-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
     .table-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; justify-content: flex-end; }
+    .sort-control { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+    .sort-control select { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 6px 8px; font-size: 12px; box-shadow: var(--shadow); }
     .table-wrap { overflow: auto; }
     table { width: 100%; border-collapse: collapse; min-width: 880px; }
     th {
@@ -233,8 +235,19 @@
             <p>仅显示通过住宅检测的节点。延迟为服务端到节点入口的 TCP 连接或 UDP OpenVPN 控制探测。</p>
           </div>
           <div class="table-tools">
+            <label class="sort-control">排序
+              <select id="sortSelect">
+                <option value="default">默认（国家/IP）</option>
+                <option value="latency_asc">延迟从低到高</option>
+                <option value="latency_desc">延迟从高到低</option>
+                <option value="country">国家</option>
+                <option value="fraud_asc">欺诈分从低到高</option>
+                <option value="fraud_desc">欺诈分从高到低</option>
+                <option value="selected">选中的优先</option>
+              </select>
+            </label>
             <button class="btn small" id="copySelected" disabled>复制选中</button>
-            <button class="btn small" id="testAll">测延迟并排序</button>
+            <button class="btn small" id="testAll">测延迟</button>
           </div>
         </div>
         <div class="table-wrap">
@@ -271,7 +284,7 @@
       selected: new Set(),
       status: null,
       loading: false,
-      sortByLatency: false,
+      sortMode: "default",
     };
 
     const $ = (selector) => document.querySelector(selector);
@@ -377,17 +390,43 @@
       return 0;
     }
 
-    function renderRows() {
-      const rows = [...state.rows];
-      if (state.sortByLatency) {
-        rows.sort((left, right) => {
+    function sortRows(rows) {
+      const mode = state.sortMode;
+      if (mode === "default") return rows;
+      rows.sort((left, right) => {
+        if (mode === "latency_asc" || mode === "latency_desc") {
           const leftRank = latencyRank(left);
           const rightRank = latencyRank(right);
           if (leftRank !== rightRank) return leftRank - rightRank;
           if (leftRank !== 0) return 0;
-          return state.latencies.get(left.node.meta.id) - state.latencies.get(right.node.meta.id);
-        });
-      }
+          const difference =
+            state.latencies.get(left.node.meta.id) - state.latencies.get(right.node.meta.id);
+          return mode === "latency_asc" ? difference : -difference;
+        }
+        if (mode === "country") {
+          return left.node.meta.country_short.localeCompare(right.node.meta.country_short)
+            || left.node.meta.ip.localeCompare(right.node.meta.ip);
+        }
+        if (mode === "fraud_asc" || mode === "fraud_desc") {
+          const leftFraud = left.check?.fraud_score;
+          const rightFraud = right.check?.fraud_score;
+          if (leftFraud == null && rightFraud == null) return 0;
+          if (leftFraud == null) return 1;
+          if (rightFraud == null) return -1;
+          return mode === "fraud_asc" ? leftFraud - rightFraud : rightFraud - leftFraud;
+        }
+        if (mode === "selected") {
+          const leftSelected = state.selected.has(left.node.meta.id);
+          const rightSelected = state.selected.has(right.node.meta.id);
+          return Number(rightSelected) - Number(leftSelected);
+        }
+        return 0;
+      });
+      return rows;
+    }
+
+    function renderRows() {
+      const rows = sortRows([...state.rows]);
       $("#nodeRows").innerHTML = rows.map((row) => {
         const node = row.node.meta;
         const check = row.check || {};
@@ -495,12 +534,11 @@
           }
           renderRows();
         });
-        state.sortByLatency = true;
         renderRows();
-        toast("延迟测试完成，已按延迟排序");
+        toast("延迟测试完成");
       } finally {
         $("#testAll").disabled = false;
-        $("#testAll").textContent = "测延迟并排序";
+        $("#testAll").textContent = "测延迟";
       }
     }
 
@@ -572,6 +610,11 @@
         }
         renderRows();
       }
+    });
+
+    $("#sortSelect").addEventListener("change", (event) => {
+      state.sortMode = event.target.value;
+      renderRows();
     });
 
     $("#subUrl").value = `${location.origin}/v1/subscription`;
