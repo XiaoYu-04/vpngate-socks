@@ -1,6 +1,6 @@
 # 运维
 
-M0 是无特权的节点目录工具；M1 是前台单隧道，需要 root/capabilities、netns 和 NAT；M2 才是常驻服务 + systemd。本文把已实现部分和 M2 设计分开。
+M0 是无特权的节点目录工具；M1 是前台单隧道，需要 root/capabilities、netns 和 NAT；M2 起是常驻服务 + systemd；M4 增加后台住宅扫描和按需 SOCKS 网关。
 
 ## M0：节点目录
 
@@ -296,6 +296,8 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 
 ## M3：UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警、多实例与 API 认证（已实现）
 
+> M4 已把旧管理面板替换为住宅节点池；节点 CRUD/隧道表单/告警面板不再出现在 dashboard，API 仍保留。
+
 客户端流程：
 
 1. 和普通 SOCKS5 一样连接 `127.0.0.1:2000N/TCP`，完成 greeting；启用认证时先完成 RFC1929。
@@ -387,7 +389,7 @@ sudo ./target/release/vpngate-socks serve --instance b --slot-base 3 \
 - 探测成功/失败同时更新进程内 EWMA 成功率（`alpha=0.3`，初值 `0.5`），供 `country` 选节点和 replacement 排序使用；重启后丢失。
 - 告警只在内存 ring，重启丢失；无 webhook/持久化。`/dashboard` 显示最近 8 条。
 
-### Web 管理与指标面板
+### 住宅网关与面板（M4）
 
 中文界面。浏览器打开：
 
@@ -396,11 +398,14 @@ http://127.0.0.1:8080/dashboard
 ```
 
 - `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
-- 每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`；顶部只显示运行/启动/停止、黑名单和告警，其他计数在 `/metrics`。
-- 隧道表显示节点、国家、SOCKS5/直连端口、TTL、健康失败、最后探测/使用和最近错误。隧道面板右上角“复制聚合订阅”调用 `GET /v1/subscription`，复制所有 running 隧道的 Clash SOCKS5 YAML；启用 RFC1929 时 YAML 含用户名/密码。
-- “VPN Gate 节点”面板从 `/v1/nodes` 加载本地缓存，支持按国家、协议、API Score/Ping/Speed 排序和 20/50/100 数量筛选；节点表支持勾选/全选，最多选 8 个后“批量添加”依次创建隧道（达到容量上限时按 LRU 淘汰），结果汇总成功/失败数量；点“从 VPN Gate 获取”会调用受认证保护的 `POST /v1/nodes/fetch`，服务端重新抓取并原子替换 SQLite 缓存，再自动刷新列表；`API Ping` 是缓存值，`连接延迟` 是服务端对节点 IP:端口的 TCP 握手耗时（不是 ICMP；UDP 节点不支持）。每行“测连接”测单行；表单里的“一键测连接”检测当前列表，最多 6 个并发，结束后显示成功/失败数量；连接失败时显示“失败”，悬停可看原因；右上角“测 VPN Gate”测试本服务器到 `https://www.vpngate.net/api/iphone/` 的 HTTPS 首字节耗时（含 DNS/TCP/TLS）并显示 HTTP 状态；“选用”会切换到节点模式并填入节点 ID。节点列表不会每 5 秒自动刷新，需要点“刷新列表”。
-- “新建隧道”表单支持按国家或精确节点 ID 创建，可选 `proto`、`ttl_sec`、`slot`；每行“删除”按钮先确认再调用 `DELETE /v1/tunnels/{id}`。写操作与 JSON API 共用可选 bearer token；无 token 时任何能访问 loopback dashboard 的人都能管理隧道。
-- HTML 本身公开；数据请求受可选 API token 保护。收到 401 时弹窗索取令牌，保存在 `sessionStorage`；顶部“令牌”按钮可替换/清除。依赖 API 只 bind loopback；浏览器已实测带 token 加载、创建、删除和告警显示。
+- 启动后立即在后台抓取全量节点并逐个经真实隧道访问 `https://my.ippure.com/v1/info`；只把 `isResidential=true` 的节点写入 `node_checks`。之后每 24 小时自动扫描；面板“立即扫描”调用 `POST /v1/scan`，扫描期间保留上一轮住宅列表。
+- `/v1/residential` 返回住宅节点、出口 IP、ASN/组织、欺诈分、检测时间和本地端口；同一 IP 只保留一行。节点表支持“测延迟并排序”（服务端到节点 IP:端口的 TCP 握手）、勾选和“复制选中”、单行“复制单节点”。
+- 每个住宅节点固定分配 `127.0.0.1:31000..31253` 的端口；端口映射存 SQLite `gateway_ports`，重启保持稳定。`serve` 启动时绑定整个端口段，但没有映射的端口直接关闭。
+- 面板订阅 URL 为 `http://127.0.0.1:8080/v1/subscription`，返回 Base64 编码的 `socks://127.0.0.1:<port>#<country>-<ip>` 列表，v2rayN 可一次导入全部住宅节点；单节点链接来自 `/v1/nodes/{id}/subscription`。导入本身不建隧道；首次连接某端口时控制面才创建该节点隧道（最多 8 个，容量满 LRU 驱逐），再把它当普通 SOCKS5 转发。首次连接可能需要数秒到数十秒。
+- 页面每 4 秒刷新 `/v1/scan/status`，每 15 秒刷新住宅列表，每 10 秒统计 `/v1/tunnels` 的 running 数量；不再有节点 CRUD、隧道创建/删除或告警面板。
+- 启用 API token 时 `/v1/residential`、`/v1/scan`、`/v1/subscription` 同样需要 token。面板收到 401 会弹窗索取并存入 `sessionStorage`；v2rayN 不能携带 Authorization，推荐在无 token 的 loopback 部署使用订阅 URL，或在面板“复制订阅内容”后手动导入。
+- 已实测：部署后 `/v1/residential` 返回 34 个去重住宅节点；通过端口 31022 首次 SOCKS5 连接约 9 秒建链，`my.ippure.com` 返回 `isResidential=true`；订阅 Base64 解码出全部链接；API token 下未认证 401、认证 200。
+
 
 限制：
 
@@ -424,6 +429,11 @@ M3 已验收：
 - EWMA：`serve::tests::ewma_moves_toward_probe_outcomes` 验证成功/失败更新；进程内评分用于 `country` 候选和 replacement。
 - API 认证：未配置 token 时 `/v1/tunnels` 200；配置后无 token 401（JSON + `WWW-Authenticate: Bearer`），带 token 200/创建/删除/日志成功；`/healthz`、`/metrics`、`/dashboard` 保持 200；`/v1/pac` 未配置 PAC 时返回 409 而非 401，证明认证豁免；面板从 `sessionStorage` 读取 token 后加载隧道和告警。
 - 多实例：a/slot 1 与 b/slot 9 同时运行，`vg1`/`vg9`、`20001`/`20009`、独立运行目录；SIGKILL a 重启只清理 vg1，b 的隧道和出口仍可用。
+- 住宅扫描：启动/手动扫描 98 个节点，旧检查结果在扫描期间保留；`/v1/scan/status` 更新 completed/current/residential。
+- 按需网关：端口 31022 无预先隧道，首次 `curl --socks5-hostname` 触发创建，约 9 秒后返回住宅出口；订阅/单节点链接格式正确。
+- 去重：同一住宅 IP 的多个 VPN Gate 配置只保留一行，聚合订阅也不重复。
+- 端口持久化：重启后 `gateway_ports` 不变；扫描新增住宅节点自动分配空闲端口。
+- 新面板：住宅表、延迟测试/排序、复制单节点/选中、订阅 URL/内容、扫描进度和 Token 按钮；API token 下数据请求需要认证。
 
 ## 观测（M2 已实现）
 
@@ -443,7 +453,7 @@ M3 已验收：
 
 ## 安全清单
 
-- M1/M2/M3 relay（TCP+UDP）和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
+- M1/M2/M3/M4 relay（TCP+UDP）、住宅网关端口和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
 - SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用 SOCKS5 认证时禁用。HTTP API 可启用 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开；未启用 token 时不要暴露到 LAN/公网。token 不是 TLS，公网暴露仍需反向代理或防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
@@ -464,3 +474,7 @@ M3 已验收：
 | API `504` | 启动/停止超时 | 检查 openvpn 日志和残留 netns；DELETE 重试 |
 | 端口冲突 | relay 端口被占用 | 换 slot/端口；启动失败要显式报错 |
 | M1 前台崩溃/清理失败 | 未收到 SIGINT/SIGTERM，或进程组未杀干净 | 手工杀 pgid，删除 `vg*` netns/veth 和 per-slot iptables 规则；M2 启动对账 |
+| `/v1/residential` 为空 | 首次扫描尚未完成，或旧检查节点 ID 已被新抓取替换 | 看 `/v1/scan/status`；等待/触发扫描；扫描期间旧列表会保留 |
+| 订阅端口连接被关闭 | 端口无映射（非住宅/扫描未完成）或 31000..31253 被占用 | 检查 `/v1/residential` 的 port；`ss -ltnp` 查端口；重启后端口持久化 |
+| 首次连接很慢 | 按需启动 OpenVPN 隧道 | 正常可能数秒到数十秒；看 `/v1/tunnels`/日志；节点失败会返回关闭连接 |
+| 扫描一直停住 | 节点启动超时/网络/DNS/ippure 不可达 | 查看 `/v1/scan/status` current 和 openvpn 日志；`POST /v1/scan` 重试；检查节点黑名单/容量 |

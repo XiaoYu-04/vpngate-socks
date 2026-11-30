@@ -1,14 +1,19 @@
 //! SQLite cache for the node catalog.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{ConfigMeta, FetchRun, Node, NodeFilter, NodeMeta, NodeRow, SortBy, Stats};
+use crate::model::{
+    ConfigMeta, FetchRun, Node, NodeCheck, NodeFilter, NodeMeta, NodeRow, SortBy, Stats,
+};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+const GATEWAY_PORT_START: u16 = 31_000;
+const GATEWAY_PORT_COUNT: u16 = 254;
 
 pub struct Db {
     conn: Connection,
@@ -207,6 +212,130 @@ impl Db {
             .context("read node list rows")
     }
 
+    pub fn save_check(&mut self, check: &NodeCheck) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO node_checks (
+                    node_id, checked_at, reachable, residential, egress_ip,
+                    country, asn, organization, fraud_score, error
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    check.node_id,
+                    check.checked_at,
+                    i64::from(check.reachable),
+                    i64::from(check.residential),
+                    check.egress_ip,
+                    check.country,
+                    check.asn,
+                    check.organization,
+                    check.fraud_score,
+                    check.error,
+                ],
+            )
+            .with_context(|| format!("save check for node {}", check.node_id))?;
+        Ok(())
+    }
+
+    pub fn checks(&self) -> Result<HashMap<String, NodeCheck>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT node_id, checked_at, reachable, residential, egress_ip,
+                        country, asn, organization, fraud_score, error
+                 FROM node_checks",
+            )
+            .context("prepare node checks query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(NodeCheck {
+                    node_id: row.get(0)?,
+                    checked_at: row.get(1)?,
+                    reachable: row.get::<_, i64>(2)? != 0,
+                    residential: row.get::<_, i64>(3)? != 0,
+                    egress_ip: row.get(4)?,
+                    country: row.get(5)?,
+                    asn: row.get(6)?,
+                    organization: row.get(7)?,
+                    fraud_score: row.get(8)?,
+                    error: row.get(9)?,
+                })
+            })
+            .context("run node checks query")?;
+        rows.map(|row| row.map(|check| (check.node_id.clone(), check)))
+            .collect::<rusqlite::Result<HashMap<_, _>>>()
+            .context("read node checks")
+    }
+
+    /// Assign a stable local gateway port to each residential node. Mappings
+    /// for nodes outside the current residential set are removed.
+    pub fn assign_gateway_ports(&mut self, node_ids: &[String]) -> Result<HashMap<String, u16>> {
+        let wanted: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+        let mut existing = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT node_id, port FROM gateway_ports")
+                .context("prepare gateway port query")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .context("run gateway port query")?;
+            for row in rows {
+                let (node_id, port) = row.context("read gateway port row")?;
+                if wanted.contains(node_id.as_str()) {
+                    if let Ok(port) = u16::try_from(port) {
+                        existing.insert(node_id, port);
+                    }
+                }
+            }
+        }
+
+        let mut used: HashSet<u16> = existing.values().copied().collect();
+        let mut mapping = HashMap::new();
+        let mut next_port = GATEWAY_PORT_START;
+        let mut ordered = node_ids.to_vec();
+        ordered.sort();
+        ordered.dedup();
+        for node_id in ordered {
+            let port = if let Some(port) = existing.get(&node_id) {
+                *port
+            } else {
+                while used.contains(&next_port)
+                    && u32::from(next_port) < u32::from(GATEWAY_PORT_START + GATEWAY_PORT_COUNT)
+                {
+                    next_port += 1;
+                }
+                if u32::from(next_port) >= u32::from(GATEWAY_PORT_START + GATEWAY_PORT_COUNT) {
+                    bail!("no gateway ports available");
+                }
+                let port = next_port;
+                used.insert(port);
+                next_port += 1;
+                port
+            };
+            mapping.insert(node_id, port);
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .context("begin gateway port transaction")?;
+        tx.execute("DELETE FROM gateway_ports", [])
+            .context("clear gateway ports")?;
+        {
+            let mut stmt = tx
+                .prepare_cached("INSERT INTO gateway_ports (node_id, port) VALUES (?1, ?2)")
+                .context("prepare gateway port insert")?;
+            for (node_id, port) in &mapping {
+                stmt.execute(params![node_id, i64::from(*port)])
+                    .with_context(|| format!("insert gateway port for node {node_id}"))?;
+            }
+        }
+        tx.commit().context("commit gateway port transaction")?;
+        Ok(mapping)
+    }
+
     pub fn node_config(&self, node_id: &str) -> Result<Option<String>> {
         self.conn
             .query_row(
@@ -380,9 +509,32 @@ fn init_schema(conn: &Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_nodes_ping ON nodes(ping ASC);",
         )
         .context("create database schema")?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .context("set database schema version")?;
     }
+
+    if version < 2 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS node_checks (
+                node_id TEXT PRIMARY KEY,
+                checked_at INTEGER NOT NULL,
+                reachable INTEGER NOT NULL,
+                residential INTEGER NOT NULL,
+                egress_ip TEXT,
+                country TEXT,
+                asn INTEGER,
+                organization TEXT,
+                fraud_score INTEGER,
+                error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS gateway_ports (
+                node_id TEXT PRIMARY KEY,
+                port INTEGER NOT NULL UNIQUE
+            );",
+        )
+        .context("create node checks schema")?;
+    }
+
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .context("set database schema version")?;
 
     Ok(())
 }
@@ -568,6 +720,45 @@ mod tests {
         assert_eq!(node.config.remote_port, Some(443));
         assert_eq!(node.config_b64, "cfg-203.0.113.1");
         assert!(db.get_node("missing").unwrap().is_none());
+    }
+
+    fn sample_check(node_id: &str, residential: bool) -> NodeCheck {
+        NodeCheck {
+            node_id: node_id.to_owned(),
+            checked_at: 1,
+            reachable: true,
+            residential,
+            egress_ip: Some("198.51.100.1".to_owned()),
+            country: Some("JP".to_owned()),
+            asn: Some(1),
+            organization: Some("Example".to_owned()),
+            fraud_score: Some(5),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn stores_checks_and_keeps_gateway_ports_stable() {
+        let mut db = seeded_db();
+        db.save_check(&sample_check("203.0.113.1:443", true))
+            .unwrap();
+        db.save_check(&sample_check("203.0.113.2:443", true))
+            .unwrap();
+        let checks = db.checks().unwrap();
+        assert!(checks["203.0.113.1:443"].residential);
+
+        let ids = vec!["203.0.113.1:443".to_owned(), "203.0.113.2:443".to_owned()];
+        let first = db.assign_gateway_ports(&ids).unwrap();
+        let second = db.assign_gateway_ports(&ids).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 2);
+        assert!(first.values().all(|port| *port >= 31_000));
+
+        let trimmed = db
+            .assign_gateway_ports(&["203.0.113.2:443".to_owned()])
+            .unwrap();
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed["203.0.113.2:443"], first["203.0.113.2:443"]);
     }
 
     #[test]

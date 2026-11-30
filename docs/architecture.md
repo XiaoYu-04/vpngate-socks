@@ -1,6 +1,6 @@
 # 架构
 
-本文描述 M0/M1/M2/M3 已实现的设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。节点选择使用进程内 EWMA 成功率评分。
+本文描述 M0/M1/M2/M3 与住宅网关（M4）已实现的设计。M1 是前台单隧道；M2 的 `serve`/CRUD/池/TTL/健康/LRU/对账/systemd/metrics/logs 已实现，8 并发已验收；M3 的 IPv4 UDP ASSOCIATE、RFC1929、PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。M4 在启动时抓取全量节点，后台经真实隧道逐节点访问 ippure 做住宅检测，只把住宅 IP 暴露为本地按需 SOCKS 网关；节点选择使用进程内 EWMA 成功率评分。
 
 ## 目标与非目标
 
@@ -35,6 +35,8 @@ v1 非目标：
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家、多实例 | 先验证稳定性；M2 按需创建，M3 可选预热/分片 |
 | 多实例 | 独立实例名、全局 slot 区间、运行目录 | 地址/netns/端口/NAT 由 slot 派生，不共享 slot |
+| 住宅网关 | 每住宅节点固定本地端口，首次连接按需建隧道 | v2rayN 一次导入全部节点；不常驻 62 条隧道，最多 8 个活跃 |
+| 住宅检测 | 启动 + 每 24 小时经真实隧道请求 ippure | 只保留 `isResidential=true`；检测结果持久化，扫描期间保留旧列表 |
 | 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC；可选 API token | UDP/认证/PAC/API token 已实现 |
 
 ## M0：节点目录
@@ -90,7 +92,7 @@ CLI: nodes list / nodes stats
 - 已实现：进程内 EWMA 成功率评分，健康探测成功/失败更新；`country` 选节点和 replacement 优先最高分候选（初值 0.5，`alpha=0.3`）。
 - 已实现：可选 bearer token 控制面认证，详见 M3 和 API 章节。
 
-## 拓扑（M1/M2/M3 已实现）
+## 拓扑（M1/M2/M3/M4 已实现）
 
 ```mermaid
 flowchart LR
@@ -176,12 +178,16 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 每国最多尝试 3 个节点；初始化失败节点进入 600 秒黑名单，下一次尝试选择同国下一节点。
 - 预热隧道是普通记录，查询、PAC、TTL、健康检查和 DELETE 行为一致。
 
-### Web 管理与指标面板
+### 住宅网关与面板（M4）
 
-- `GET /dashboard` 返回中文 `assets/dashboard.html`（编译时 `include_str!` 嵌入），`/` 307 重定向到 `/dashboard`。
-- 页面无 CDN/外部 JS/CSS；每 5 秒拉取 `/v1/tunnels`、`/metrics` 和 `/v1/alerts`，解析 Prometheus 文本并更新卡片与隧道表。
-- 顶部只显示 running/starting/stopping、黑名单和告警；created/deleted/evicted/expired/replacements/probes/failures 等计数保留在 `/metrics`，不占首屏。隧道表显示端口、TTL、最后探测/使用和最近错误。
-- 面板可管理：“VPN Gate 节点”面板从 `/v1/nodes` 加载缓存，支持勾选/全选和最多 8 个节点的“批量添加”（依次调用创建 API，容量不足按 LRU 淘汰），支持国家/协议/排序/数量筛选，“从 VPN Gate 获取”调用 `POST /v1/nodes/fetch` 重新抓取并原子替换缓存，`API Ping` 为缓存值，“连接延迟”为服务端到节点端口的 TCP 握手耗时，“测连接”测单行，“一键测连接”并发检测当前列表并汇总结果；右上角“测 VPN Gate”测服务端到 `https://www.vpngate.net/api/iphone/` 的 HTTPS 首字节耗时（含 DNS/TCP/TLS）；隧道面板“复制聚合订阅”调用 `GET /v1/subscription`，输出 running 隧道的 Clash SOCKS5 YAML；“选用”填入创建表单；“新建隧道”表单按国家或节点 ID 创建（可选协议/TTL/slot），每行“删除”确认后调用 DELETE；写操作与 JSON API 共用可选 API token。HTML 公开，数据请求受 token 保护；401 时弹窗，令牌存 `sessionStorage`，“令牌”按钮可修改/清除。依赖控制面默认 bind `127.0.0.1`。浏览器实测带 token 创建/删除。
+- SQLite schema v2 新增 `node_checks`（最近检测结果）和 `gateway_ports`（节点到本地端口的稳定映射）；`nodes`/`node_configs` 仍由抓取事务替换。`node_checks` 不随 `nodes` 删除，扫描期间可继续展示上一轮结果。
+- `scan_loop` 在服务启动后立即执行一轮，之后每 24 小时；`POST /v1/scan` 可手动触发。扫描先抓取全量 VPN Gate 节点并替换目录，读取每个节点，依次创建临时隧道（`evict=false`）、经 SOCKS5 请求 `https://my.ippure.com/v1/info`、保存 `node_checks`，再停止临时隧道。完成前旧检测结果仍保留；`GET /v1/scan/status` 暴露 phase/total/completed/current/residential。
+- 检测成功时 `residential = isResidential`，保存出口 IP、国家、ASN、组织、欺诈分；失败记录 `reachable=false` 和错误。控制台只从 `/v1/residential` 读取 `residential=1` 且仍在 `nodes` 中的行，并按 IP 去重。
+- `gateway_ports` 为每个住宅节点分配 `31000..31253` 的稳定端口；启动/扫描中/扫描结束都会刷新映射。`serve` 在启动时绑定整个端口段（127.0.0.1），每个 listener 按当前端口映射查节点。
+- 首次有客户端连到某端口时，`gateway_endpoint` 在 `create_lock` 下复用该节点 running 隧道或创建新隧道（TTL 3600，容量满时 LRU 驱逐），客户端字节被双向转发到隧道的 SOCKS5 relay。一次导入 62 个节点不会预先启动 62 条隧道。
+- `GET /v1/subscription` 输出 Base64 编码的换行分隔 `socks://127.0.0.1:<port>#<country>-<ip>`；`GET /v1/nodes/{id}/subscription` 输出单节点链接。v2rayN 可直接导入聚合订阅。
+- `GET /dashboard` 返回重写后的中文 `assets/dashboard.html`（编译时嵌入，无外部资源）：只显示住宅节点池、扫描进度、活跃隧道数、订阅 URL、节点表、延迟测试/排序、勾选复制和单节点复制；不再展示原始节点 CRUD、隧道创建或告警面板。API token 启用时面板在 401 后弹窗并把 token 存在 `sessionStorage`。
+- 实测：启动扫描 98 个节点时旧住宅表仍可展示；`/v1/residential` 返回 34 个去重住宅节点；通过 `127.0.0.1:31022` 首次 SOCKS5 连接约 9 秒建链并返回 `isResidential=true`；Base64 订阅可解码为全部住宅节点链接；带/不带 token 的 `/v1/residential` 分别为 200/401。
 
 ### 告警与出口 IP
 
@@ -191,7 +197,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 首次观测到出口 IP 且与节点 IP 不同 → `exit_ip_mismatch`（warning，提示节点侧 NAT），不判失败；后续成功探测变化 → `exit_ip_changed`。换节点时清空，避免旧出口误报。
 - 每次探测成功/失败更新 `NodeScores` 的 EWMA（`alpha=0.3`，初值 0.5）；`country` 选节点和 replacement 使用该分数。仅进程内，重启丢失。
 - 告警消息在入 ring 前截断到 800 字符，日志同样使用截断后的消息。
-- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；58 个测试。
+- 已实测：capacity eviction 告警、节点启动失败告警、exit IP 写入 DTO、`exit_ip_mismatch`（节点 `219.100.37.88`/出口 `219.100.37.238`）、面板显示告警；59 个测试。
 - 流量计数已实测：真实隧道经 SOCKS5 下载 200000 字节后，`rx_bytes` 226921、`tx_bytes` 11585，`/metrics` 同名 counter 与面板 RX/TX 一致；节点替换后累计值继续增长。
 
 ### 多实例隔离
@@ -201,7 +207,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 默认实例 `default` 运行目录仍为 `/run/vpngate-socks/t/<slot>`；其他实例为 `/run/vpngate-socks/instances/<name>/t/<slot>`。
 - 启动对账只扫描本实例的 slot 区间/运行目录，进程 cmdline 必须匹配本实例运行目录；因此一个实例重启不会杀另一个实例的 netns/进程。
 - API、dashboard、PAC 和指标各自属于实例自己的 HTTP 监听端口；tunnel ID 为全局 `t<slot>`。
-- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；58 个测试。
+- 已实测：a/slot 1 与 b/slot 9 同时运行，slot/dir/netns/port 隔离；SIGKILL a 后重启只清 vg1，b 的 vg9 和 SOCKS5 出口保持可用；59 个测试。
 
 ## 地址与端口规划
 
@@ -213,6 +219,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 | agent TCP | `10.200.<slot>.2:1080` |
 | agent UDP | `10.200.<slot>.2:1081`（关联期间） |
 | 默认 relay | `127.0.0.1:20000 + slot`（TCP + UDP） |
+| 住宅网关 | `127.0.0.1:31000..31253`（按需 SOCKS5） |
 | 隧道设备 | 每个 ns 内固定 `tun0` |
 | 默认实例运行目录 | `/run/vpngate-socks/t/<slot>/` |
 | 多实例运行目录 | `/run/vpngate-socks/instances/<name>/t/<slot>/` |
@@ -289,9 +296,13 @@ GET    /v1/pac
 GET    /v1/alerts?limit=100
 GET    /v1/nodes?country=JP&proto=tcp&limit=20
 POST   /v1/nodes/fetch
+GET    /v1/residential
+GET    /v1/scan/status
+POST   /v1/scan
+GET    /v1/nodes/{id}/subscription
 GET    /v1/nodes/{id}/latency
 GET    /v1/vpngate/latency
-GET    /v1/subscription
+GET    /v1/subscription        # Base64 SOCKS links, all residential nodes
 GET    /v1/tunnels
 POST   /v1/tunnels        {node_id? | country?, proto?, slot?, ttl_sec?}
 DELETE /v1/tunnels/{id}

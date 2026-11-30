@@ -17,10 +17,12 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -28,7 +30,7 @@ use tokio::time::{sleep, timeout};
 use crate::alerts::{ALERT_CAPACITY, Alert, AlertStore, truncate_message};
 use crate::db::Db;
 use crate::logbuf::{self, LogRing};
-use crate::model::{Node, NodeFilter, NodeRow, SortBy};
+use crate::model::{Node, NodeCheck, NodeFilter, NodeRow, SortBy};
 use crate::netns::{self, Instance, NetnsConfig};
 use crate::openvpn::{self, NormalizedConfig};
 use crate::pac::PacConfig;
@@ -47,6 +49,10 @@ const PREWARM_ATTEMPTS: u32 = 3;
 const EWMA_ALPHA: f64 = 0.3;
 const INITIAL_NODE_SCORE: f64 = 0.5;
 const BLACKLIST_TTL_SECS: i64 = 600;
+const GATEWAY_PORT_START: u16 = 31_000;
+const GATEWAY_PORT_COUNT: u16 = 254;
+const SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const RESIDENTIAL_PROBE_URL: &str = "https://my.ippure.com/v1/info";
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
 type StopChannels = (Option<watch::Sender<bool>>, Option<oneshot::Receiver<()>>);
@@ -110,7 +116,14 @@ pub async fn run(
         credentials,
         pac,
         api_token,
+        scan: Arc::new(ScanStore::default()),
+        scan_lock: Arc::new(AsyncMutex::new(())),
+        gateway_ports: Arc::new(Mutex::new(HashMap::new())),
     };
+    if let Err(error) = refresh_gateway_ports(&state).await {
+        tracing::warn!(%error, "gateway port assignment failed");
+    }
+    start_gateway(state.clone()).await;
     let app = router(state.clone()).layer(middleware::from_fn_with_state(
         state.clone(),
         require_api_token,
@@ -120,11 +133,13 @@ pub async fn run(
         .with_context(|| format!("bind HTTP listener on {listen}"))?;
     println!("serving on http://{listen}");
 
+    let scan_state = state.clone();
     let prewarm = (!prewarm_countries.is_empty()).then(|| {
         tracing::info!(?prewarm_countries, "prewarming tunnels");
         tokio::spawn(prewarm_tunnels(state, prewarm_countries))
     });
     let reaper = tokio::spawn(reap_loop(manager.clone()));
+    let scanner = tokio::spawn(scan_loop(scan_state));
     let server_result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = shutdown::wait().await;
@@ -134,6 +149,7 @@ pub async fn run(
         task.abort();
     }
     reaper.abort();
+    scanner.abort();
     manager.shutdown_all().await;
     server_result.context("run HTTP server")?;
     Ok(())
@@ -246,8 +262,12 @@ fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/pac", get(pac_script))
         .route("/v1/alerts", get(alerts))
+        .route("/v1/residential", get(residential_nodes))
+        .route("/v1/scan/status", get(scan_status))
+        .route("/v1/scan", post(trigger_scan))
         .route("/v1/nodes", get(nodes))
         .route("/v1/nodes/fetch", post(refresh_nodes))
+        .route("/v1/nodes/{id}/subscription", get(node_subscription))
         .route("/v1/nodes/{id}/latency", get(node_latency))
         .route("/v1/vpngate/latency", get(vpngate_latency))
         .route("/v1/subscription", get(subscription))
@@ -266,6 +286,53 @@ struct AppState {
     credentials: Option<Arc<Credentials>>,
     pac: Option<Arc<PacConfig>>,
     api_token: Option<Arc<str>>,
+    scan: Arc<ScanStore>,
+    scan_lock: Arc<AsyncMutex<()>>,
+    gateway_ports: Arc<Mutex<HashMap<u16, String>>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ScanStatus {
+    running: bool,
+    phase: &'static str,
+    total: usize,
+    completed: usize,
+    residential: usize,
+    current: Option<String>,
+    last_run_at: Option<i64>,
+    last_error: Option<String>,
+}
+
+impl Default for ScanStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            phase: "idle",
+            total: 0,
+            completed: 0,
+            residential: 0,
+            current: None,
+            last_run_at: None,
+            last_error: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScanStore {
+    status: Mutex<ScanStatus>,
+}
+
+impl ScanStore {
+    fn lock(&self) -> MutexGuard<'_, ScanStatus> {
+        self.status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn snapshot(&self) -> ScanStatus {
+        self.lock().clone()
+    }
 }
 
 async fn root() -> Redirect {
@@ -503,6 +570,415 @@ async fn vpngate_latency() -> Json<VpnGateLatency> {
     })
 }
 
+#[derive(Debug, Serialize)]
+struct ResidentialNodeDto {
+    node: NodeRow,
+    check: NodeCheck,
+    port: Option<u16>,
+}
+
+async fn residential_nodes(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ResidentialNodeDto>>, ApiError> {
+    let db_path = state.manager.db_path.clone();
+    let ports = state
+        .gateway_ports
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let mut rows = tokio::task::spawn_blocking(move || {
+        let db = Db::open(&db_path)?;
+        let checks = db.checks()?;
+        let nodes = db.list(&NodeFilter {
+            limit: None,
+            ..NodeFilter::default()
+        })?;
+        let ports_by_node: HashMap<String, u16> = ports
+            .iter()
+            .map(|(port, node)| (node.clone(), *port))
+            .collect();
+        let mut rows = Vec::new();
+        for node in nodes {
+            let Some(check) = checks.get(&node.meta.id) else {
+                continue;
+            };
+            if !check.residential {
+                continue;
+            }
+            rows.push(ResidentialNodeDto {
+                port: ports_by_node.get(&node.meta.id).copied(),
+                node,
+                check: check.clone(),
+            });
+        }
+        rows.sort_by(|left, right| {
+            left.node
+                .meta
+                .country_short
+                .cmp(&right.node.meta.country_short)
+                .then_with(|| left.node.meta.ip.cmp(&right.node.meta.ip))
+        });
+        let mut seen = HashSet::new();
+        rows.retain(|row| seen.insert(row.node.meta.ip.clone()));
+        Ok::<_, anyhow::Error>(rows)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::internal)?;
+    rows.retain(|row| row.port.is_some());
+    Ok(Json(rows))
+}
+
+async fn scan_status(State(state): State<AppState>) -> Json<ScanStatus> {
+    Json(state.scan.snapshot())
+}
+
+async fn trigger_scan(State(state): State<AppState>) -> Json<ScanStatus> {
+    if !state.scan.lock().running {
+        let task_state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = run_scan(&task_state).await {
+                tracing::warn!(%error, "residential scan failed");
+            }
+        });
+    }
+    Json(state.scan.snapshot())
+}
+
+async fn scan_loop(state: AppState) {
+    loop {
+        if let Err(error) = run_scan(&state).await {
+            tracing::warn!(%error, "residential scan failed");
+        }
+        sleep(SCAN_INTERVAL).await;
+    }
+}
+
+async fn run_scan(state: &AppState) -> Result<()> {
+    let _scan_guard = state.scan_lock.lock().await;
+    {
+        let mut status = state.scan.lock();
+        status.running = true;
+        status.phase = "fetching";
+        status.total = 0;
+        status.completed = 0;
+        status.residential = 0;
+        status.current = None;
+        status.last_error = None;
+    }
+    let result = run_scan_inner(state).await;
+    if let Err(error) = &result {
+        let mut status = state.scan.lock();
+        status.running = false;
+        status.phase = "error";
+        status.current = None;
+        status.last_error = Some(error.to_string());
+    }
+    result
+}
+
+async fn run_scan_inner(state: &AppState) -> Result<()> {
+    let source = crate::api::API_URL;
+    let fetched = crate::api::fetch_nodes(source, Duration::from_secs(30))
+        .await
+        .context("fetch VPN Gate catalog")?;
+    let node_count = fetched.len();
+    let db_path = state.manager.db_path.clone();
+    let source_owned = source.to_owned();
+    let fetched_for_db = fetched.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut db = Db::open(&db_path)?;
+        db.replace_all(&fetched_for_db, &source_owned, 0)?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|error| anyhow!("scan database task failed: {error}"))??;
+    if let Err(error) = refresh_gateway_ports(state).await {
+        tracing::warn!(%error, "gateway refresh after fetch failed");
+    }
+
+    {
+        let mut status = state.scan.lock();
+        status.phase = "verifying";
+        status.total = node_count;
+    }
+
+    for node in fetched {
+        let node_id = node.meta.id;
+        {
+            let mut status = state.scan.lock();
+            status.current = Some(node_id.clone());
+        }
+        let check = scan_node(state, &node_id).await;
+        let residential = check.residential;
+        let db_path = state.manager.db_path.clone();
+        let check_for_db = check.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = Db::open(&db_path)?;
+            db.save_check(&check_for_db)
+        })
+        .await
+        .map_err(|error| anyhow!("scan database task failed: {error}"))?
+        .context("save residential check")?;
+        {
+            let mut status = state.scan.lock();
+            status.completed += 1;
+            status.residential += usize::from(residential);
+        }
+        if let Err(error) = refresh_gateway_ports(state).await {
+            tracing::warn!(%error, node_id, "gateway refresh during scan failed");
+        }
+    }
+
+    if let Err(error) = refresh_gateway_ports(state).await {
+        tracing::warn!(%error, "gateway refresh after scan failed");
+    }
+    {
+        let mut status = state.scan.lock();
+        status.running = false;
+        status.phase = "ready";
+        status.current = None;
+        status.last_run_at = Some(now_unix());
+    }
+    Ok(())
+}
+
+async fn scan_node(state: &AppState, node_id: &str) -> NodeCheck {
+    let mut temporary_id = None;
+    let endpoint = match wait_for_node_endpoint(state, node_id, 2).await {
+        Some(endpoint) => Some(endpoint),
+        None => {
+            let request = CreateTunnelRequest {
+                node_id: Some(node_id.to_owned()),
+                country: None,
+                proto: None,
+                slot: None,
+                ttl_sec: Some(300),
+            };
+            let create_guard = state.create_lock.lock().await;
+            let created = create_tunnel_locked(state, request, false).await;
+            drop(create_guard);
+            match created {
+                Ok(dto) => {
+                    temporary_id = Some(dto.id);
+                    dto.socks5.and_then(|value| value.parse().ok())
+                }
+                Err(error) => {
+                    if let Some(endpoint) = wait_for_node_endpoint(state, node_id, 90).await {
+                        Some(endpoint)
+                    } else {
+                        return failed_check(node_id, format!("start tunnel: {error}"));
+                    }
+                }
+            }
+        }
+    };
+
+    let Some(endpoint) = endpoint else {
+        if let Some(id) = temporary_id {
+            stop_scan_tunnel(state, &id).await;
+        }
+        return failed_check(node_id, "tunnel has no SOCKS5 endpoint".to_owned());
+    };
+
+    let result = probe_residential(endpoint).await;
+    if let Some(id) = temporary_id {
+        stop_scan_tunnel(state, &id).await;
+    }
+    match result {
+        Ok(info) => NodeCheck {
+            node_id: node_id.to_owned(),
+            checked_at: now_unix(),
+            reachable: true,
+            residential: info.is_residential.unwrap_or(false),
+            egress_ip: info.ip,
+            country: info.country,
+            asn: info.asn,
+            organization: info.as_organization,
+            fraud_score: info.fraud_score,
+            error: None,
+        },
+        Err(error) => failed_check(node_id, error.to_string()),
+    }
+}
+
+fn failed_check(node_id: &str, error: String) -> NodeCheck {
+    NodeCheck {
+        node_id: node_id.to_owned(),
+        checked_at: now_unix(),
+        reachable: false,
+        residential: false,
+        egress_ip: None,
+        country: None,
+        asn: None,
+        organization: None,
+        fraud_score: None,
+        error: Some(error),
+    }
+}
+
+async fn stop_scan_tunnel(state: &AppState, tunnel_id: &str) {
+    let Ok((shutdown, finished)) = state.manager.begin_stop(tunnel_id) else {
+        return;
+    };
+    if let Some(sender) = shutdown {
+        let _ = sender.send(true);
+    }
+    if let Some(finished) = finished {
+        let _ = timeout(STOP_TIMEOUT, finished).await;
+    }
+}
+
+async fn wait_for_node_endpoint(
+    state: &AppState,
+    node_id: &str,
+    attempts: u32,
+) -> Option<SocketAddr> {
+    for attempt in 0..attempts {
+        let dto = state.manager.dto_by_node(node_id)?;
+        if dto.state == "running" {
+            return dto.socks5.and_then(|value| value.parse().ok());
+        }
+        if dto.state != "starting" {
+            return None;
+        }
+        if attempt + 1 < attempts {
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResidentialInfo {
+    ip: Option<String>,
+    country: Option<String>,
+    asn: Option<i64>,
+    as_organization: Option<String>,
+    fraud_score: Option<i64>,
+    is_residential: Option<bool>,
+}
+
+async fn probe_residential(endpoint: SocketAddr) -> Result<ResidentialInfo> {
+    let proxy = reqwest::Proxy::all(format!("socks5h://{endpoint}"))
+        .context("build residential probe proxy")?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(20))
+        .user_agent(concat!("vpngate-socks/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("build residential probe client")?;
+    let response = client
+        .get(RESIDENTIAL_PROBE_URL)
+        .send()
+        .await
+        .context("request residential probe")?;
+    if !response.status().is_success() {
+        bail!("residential probe returned HTTP {}", response.status());
+    }
+    response
+        .json()
+        .await
+        .context("parse residential probe response")
+}
+
+async fn refresh_gateway_ports(state: &AppState) -> Result<HashMap<String, u16>> {
+    let db_path = state.manager.db_path.clone();
+    let mapping = tokio::task::spawn_blocking(move || {
+        let mut db = Db::open(&db_path)?;
+        let checks = db.checks()?;
+        let nodes = db.list(&NodeFilter {
+            limit: None,
+            ..NodeFilter::default()
+        })?;
+        let current: HashSet<String> = nodes.into_iter().map(|node| node.meta.id).collect();
+        let mut ids: Vec<String> = checks
+            .values()
+            .filter(|check| check.residential && current.contains(&check.node_id))
+            .map(|check| check.node_id.clone())
+            .collect();
+        ids.sort();
+        db.assign_gateway_ports(&ids)
+    })
+    .await
+    .map_err(|error| anyhow!("gateway port task failed: {error}"))??;
+    let reverse = mapping
+        .iter()
+        .map(|(node_id, port)| (*port, node_id.clone()))
+        .collect();
+    *state
+        .gateway_ports
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = reverse;
+    Ok(mapping)
+}
+
+async fn start_gateway(state: AppState) {
+    for offset in 0..GATEWAY_PORT_COUNT {
+        let port = GATEWAY_PORT_START + offset;
+        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(port, %error, "gateway port bind failed");
+                continue;
+            }
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let node_id = state
+                        .gateway_ports
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&port)
+                        .cloned();
+                    let Some(node_id) = node_id else {
+                        return;
+                    };
+                    let Some(endpoint) = gateway_endpoint(&state, &node_id).await else {
+                        return;
+                    };
+                    let Ok(mut upstream) = TcpStream::connect(endpoint).await else {
+                        return;
+                    };
+                    let mut client = client;
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+    }
+}
+
+async fn gateway_endpoint(state: &AppState, node_id: &str) -> Option<SocketAddr> {
+    if let Some(endpoint) = wait_for_node_endpoint(state, node_id, 2).await {
+        return Some(endpoint);
+    }
+    let _create_guard = state.create_lock.lock().await;
+    if let Some(endpoint) = wait_for_node_endpoint(state, node_id, 2).await {
+        return Some(endpoint);
+    }
+    let request = CreateTunnelRequest {
+        node_id: Some(node_id.to_owned()),
+        country: None,
+        proto: None,
+        slot: None,
+        ttl_sec: Some(3600),
+    };
+    match create_tunnel_locked(state, request, true).await {
+        Ok(dto) => dto.socks5.and_then(|value| value.parse().ok()),
+        Err(error) => {
+            tracing::debug!(%error, node_id, "on-demand tunnel start failed");
+            wait_for_node_endpoint(state, node_id, 90).await
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateTunnelRequest {
@@ -667,55 +1143,108 @@ async fn list_tunnels(State(state): State<AppState>) -> Json<Vec<TunnelDto>> {
     Json(state.manager.list())
 }
 
-fn yaml_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
-}
-
-async fn subscription(State(state): State<AppState>) -> Response {
-    let tunnels = state.manager.list();
-    let running: Vec<_> = tunnels
-        .iter()
-        .filter(|tunnel| tunnel.state == "running" && tunnel.socks5.is_some())
-        .collect();
-    let mut body = String::from("# vpngate-socks aggregate subscription\n");
-    if running.is_empty() {
-        body.push_str("proxies: []\n");
-    } else {
-        body.push_str("proxies:\n");
-        for tunnel in running {
-            let Some(endpoint) = tunnel
-                .socks5
-                .as_deref()
-                .and_then(|value| value.parse::<SocketAddr>().ok())
-            else {
-                continue;
-            };
-            let name = format!("vpngate-{}-{}", tunnel.id, tunnel.country);
-            body.push_str(&format!("  - name: {}\n", yaml_string(&name)));
-            body.push_str("    type: socks5\n");
-            body.push_str(&format!(
-                "    server: {}\n",
-                yaml_string(&endpoint.ip().to_string())
-            ));
-            body.push_str(&format!("    port: {}\n", endpoint.port()));
-            body.push_str("    udp: true\n");
-            if let Some(credentials) = state.credentials.as_deref() {
-                let username = String::from_utf8_lossy(&credentials.username);
-                let password = String::from_utf8_lossy(&credentials.password);
-                body.push_str(&format!("    username: {}\n", yaml_string(&username)));
-                body.push_str(&format!("    password: {}\n", yaml_string(&password)));
-            }
+fn share_fragment(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    let mut response = body.into_response();
+    encoded
+}
+
+fn share_uri(port: u16, node: &NodeRow) -> String {
+    let name = format!("{}-{}", node.meta.country_short, node.meta.ip);
+    format!("socks://127.0.0.1:{port}#{}", share_fragment(&name))
+}
+
+async fn residential_share_rows(
+    state: &AppState,
+) -> Result<Vec<(NodeRow, NodeCheck, u16)>, ApiError> {
+    let db_path = state.manager.db_path.clone();
+    let ports = state
+        .gateway_ports
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    tokio::task::spawn_blocking(move || {
+        let db = Db::open(&db_path)?;
+        let checks = db.checks()?;
+        let nodes = db.list(&NodeFilter {
+            limit: None,
+            ..NodeFilter::default()
+        })?;
+        let ports_by_node: HashMap<String, u16> = ports
+            .iter()
+            .map(|(port, node)| (node.clone(), *port))
+            .collect();
+        let mut rows = Vec::new();
+        for node in nodes {
+            let Some(check) = checks.get(&node.meta.id) else {
+                continue;
+            };
+            let Some(port) = ports_by_node.get(&node.meta.id).copied() else {
+                continue;
+            };
+            if check.residential {
+                rows.push((node, check.clone(), port));
+            }
+        }
+        rows.sort_by(|left, right| {
+            left.0
+                .meta
+                .country_short
+                .cmp(&right.0.meta.country_short)
+                .then_with(|| left.0.meta.ip.cmp(&right.0.meta.ip))
+        });
+        let mut seen = HashSet::new();
+        rows.retain(|row| seen.insert(row.0.meta.ip.clone()));
+        Ok::<_, anyhow::Error>(rows)
+    })
+    .await
+    .map_err(ApiError::join)?
+    .map_err(ApiError::internal)
+}
+
+async fn subscription(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let rows = residential_share_rows(&state).await?;
+    let body = rows
+        .iter()
+        .map(|(node, _, port)| share_uri(*port, node))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let encoded = BASE64_STANDARD.encode(body);
+    let mut response = encoded.into_response();
     response.headers_mut().insert(
         CONTENT_TYPE,
-        HeaderValue::from_static("text/yaml; charset=utf-8"),
+        HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     response
         .headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn node_subscription(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let rows = residential_share_rows(&state).await?;
+    let (node, _, port) = rows
+        .into_iter()
+        .find(|(node, _, _)| node.meta.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("residential node {id} not found")))?;
+    let mut response = share_uri(port, &node).into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1417,6 +1946,15 @@ impl Manager {
     fn dto(&self, id: &str) -> Option<TunnelDto> {
         let state = self.lock();
         state.tunnels.get(id).map(TunnelDto::from)
+    }
+
+    fn dto_by_node(&self, node_id: &str) -> Option<TunnelDto> {
+        let state = self.lock();
+        state
+            .tunnels
+            .values()
+            .find(|record| record.node_id == node_id)
+            .map(TunnelDto::from)
     }
 
     fn has_capacity(&self) -> bool {

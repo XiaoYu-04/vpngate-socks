@@ -1,6 +1,6 @@
 //! Data types shared by the API parser, database, CLI, and HTTP API.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The parts of an embedded OpenVPN configuration that are useful for
 /// filtering and diagnostics. The raw configuration is kept separately.
@@ -65,6 +65,20 @@ pub struct NodeFilter {
     pub sort: SortBy,
     /// `None` or `Some(0)` means no limit.
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCheck {
+    pub node_id: String,
+    pub checked_at: i64,
+    pub reachable: bool,
+    pub residential: bool,
+    pub egress_ip: Option<String>,
+    pub country: Option<String>,
+    pub asn: Option<i64>,
+    pub organization: Option<String>,
+    pub fraud_score: Option<i64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

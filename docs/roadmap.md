@@ -72,7 +72,7 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 58 个测试；`cargo fmt --check`、严格 clippy
+- [x] 59 个测试；`cargo fmt --check`、严格 clippy
 - [x] EWMA 成功率评分（进程内，探测成功/失败更新）与 `exit_ip_mismatch` 告警
 - [x] 可选控制面 bearer token 认证（`--api-token-file`）
 - [x] 每隧道流量计数：agent 读 ns 内 tun0，控制面累计，API/metrics/面板暴露
@@ -102,7 +102,20 @@ M2 当前验收：
 - [x] EWMA 节点评分：探测成功/失败更新进程内分数，`country` 选择/replacement 优先高分
 - [x] 可选 API bearer token：`--api-token-file`，保护除 `/v1/pac` 外的 `/v1/*`；已实测 401/200 与面板 token
 - [x] 每隧道流量计数：tun0 rx/tx 经 agent 上报，API + Prometheus + 面板；已实测下载 200000 字节
-- [x] Web 管理：中文 dashboard、VPN Gate 节点列表（筛选、从 VPN Gate 重新获取、批量勾选/添加、选用、单行/一键 TCP 连接延迟、服务端到 VPN Gate API 的 HTTPS 延迟）、创建隧道（country/node、proto、TTL、slot）与确认删除、运行中隧道复制聚合订阅（Clash SOCKS5 YAML），复用 API token；已实测批量添加、订阅复制、列表筛选、重新获取、单行/一键测连接、VPN Gate 服务延迟、选用和带 token 创建/删除
+- [x] 初版 Web 管理面板（节点列表、批量创建、隧道 CRUD、Clash YAML）；M4 已替换为住宅节点池面板
+
+## M4：住宅网关（已实现）
+
+- [x] 启动时抓取全量 VPN Gate 节点；每 24 小时自动扫描，`POST /v1/scan` 手动触发
+- [x] 经真实隧道访问 `my.ippure.com`，只保留 `isResidential=true`；结果写 SQLite `node_checks`
+- [x] 扫描期间保留上一轮结果；`/v1/scan/status` 暴露进度
+- [x] 住宅节点按 IP 去重；`/v1/residential` 返回出口 IP、ASN、组织、欺诈分和本地端口
+- [x] `gateway_ports` 持久化 31000..31253 稳定端口；绑定整个端口段，无映射端口关闭
+- [x] 首次连接按需建隧道（最多 8 个，LRU 驱逐），TCP 双向转发到隧道 SOCKS5；TTL 3600
+- [x] v2rayN Base64 聚合订阅（`/v1/subscription`）和单节点分享链接（`/v1/nodes/{id}/subscription`）
+- [x] 新中文住宅面板：扫描进度、住宅表、延迟测试/排序、勾选/单节点复制、订阅 URL/内容、Token
+- [x] 实测：住宅列表 34 条、端口 31022 首次连接约 9 秒、订阅可解码、API token 401/200
+- [x] 59 个测试；fmt/clippy
 
 ## v1 非目标
 
