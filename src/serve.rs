@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
@@ -52,6 +52,7 @@ const BLACKLIST_TTL_SECS: i64 = 600;
 const GATEWAY_PORT_START: u16 = 31_000;
 const GATEWAY_PORT_COUNT: u16 = 254;
 const SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const SCAN_CONCURRENCY: usize = 6;
 const RESIDENTIAL_PROBE_URL: &str = "https://my.ippure.com/v1/info";
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
 
@@ -739,19 +740,39 @@ async fn run_scan_inner(state: &AppState) -> Result<()> {
         tracing::warn!(%error, "gateway refresh after fetch failed");
     }
 
+    let concurrency = state.manager.max_tunnels.clamp(1, SCAN_CONCURRENCY);
     {
         let mut status = state.scan.lock();
         status.phase = "verifying";
         status.total = node_count;
+        status.current = Some(format!("{concurrency} 并发"));
     }
 
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let mut tasks = JoinSet::new();
     for node in fetched {
         let node_id = node.meta.id;
-        {
-            let mut status = state.scan.lock();
-            status.current = Some(node_id.clone());
-        }
-        let check = scan_node(state, &node_id).await;
+        let task_state = state.clone();
+        let permit = semaphore.clone();
+        tasks.spawn(async move {
+            let _permit = permit
+                .acquire_owned()
+                .await
+                .expect("scan semaphore should stay open");
+            let check = scan_node(&task_state, &node_id).await;
+            (node_id, check)
+        });
+    }
+
+    let mut completed = 0usize;
+    while let Some(result) = tasks.join_next().await {
+        let (node_id, check) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(%error, "residential scan task failed");
+                continue;
+            }
+        };
         let residential = check.residential;
         let db_path = state.manager.db_path.clone();
         let check_for_db = check.clone();
@@ -762,13 +783,16 @@ async fn run_scan_inner(state: &AppState) -> Result<()> {
         .await
         .map_err(|error| anyhow!("scan database task failed: {error}"))?
         .context("save residential check")?;
+        completed += 1;
         {
             let mut status = state.scan.lock();
-            status.completed += 1;
+            status.completed = completed;
             status.residential += usize::from(residential);
         }
-        if let Err(error) = refresh_gateway_ports(state).await {
-            tracing::warn!(%error, node_id, "gateway refresh during scan failed");
+        if completed % concurrency == 0 {
+            if let Err(error) = refresh_gateway_ports(state).await {
+                tracing::warn!(%error, node_id, "gateway refresh during scan failed");
+            }
         }
     }
 
@@ -797,9 +821,7 @@ async fn scan_node(state: &AppState, node_id: &str) -> NodeCheck {
                 slot: None,
                 ttl_sec: Some(300),
             };
-            let create_guard = state.create_lock.lock().await;
             let created = create_tunnel_locked(state, request, false).await;
-            drop(create_guard);
             match created {
                 Ok(dto) => {
                     temporary_id = Some(dto.id);

@@ -6,7 +6,7 @@
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
 - **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
-- **M4（住宅网关）**：启动时抓取全量节点，后台逐个经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个本地 SOCKS 端口（`127.0.0.1:31000..31253`），首次连接才启动对应隧道，最多 8 个活跃，LRU 驱逐。支持 v2rayN Base64 聚合订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
+- **M4（住宅网关）**：启动时抓取全量节点，后台最多 6 个并发、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个本地 SOCKS 端口（`127.0.0.1:31000..31253`），首次连接才启动对应隧道，最多 8 个活跃，LRU 驱逐。支持 v2rayN Base64 聚合订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
 
 ## 状态
 
