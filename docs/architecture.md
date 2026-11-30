@@ -186,7 +186,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - `gateway_ports` 为每个住宅节点分配 `31000..31253` 的稳定端口；启动/扫描中/扫描结束都会刷新映射。`serve` 在启动时绑定整个端口段（127.0.0.1），每个 listener 按当前端口映射查节点。
 - 首次有客户端连到某端口时，`gateway_endpoint` 在 `create_lock` 下复用该节点 running 隧道或创建新隧道（TTL 3600，容量满时 LRU 驱逐），客户端字节被双向转发到隧道的 SOCKS5 relay。一次导入 62 个节点不会预先启动 62 条隧道。
 - `GET /v1/subscription` 输出 Base64 编码的换行分隔 `socks://127.0.0.1:<port>#<country>-<ip>`；`GET /v1/nodes/{id}/subscription` 输出单节点链接。v2rayN 可直接导入聚合订阅。
-- `GET /dashboard` 返回重写后的中文 `assets/dashboard.html`（编译时嵌入，无外部资源）：只显示住宅节点池、扫描进度、活跃隧道数、订阅 URL、节点表、延迟测试/排序、勾选复制和单节点复制；不再展示原始节点 CRUD、隧道创建或告警面板。API token 启用时面板在 401 后弹窗并把 token 存在 `sessionStorage`。
+- `GET /dashboard` 返回重写后的中文 `assets/dashboard.html`（编译时嵌入，无外部资源）：只显示住宅节点池、扫描进度、活跃隧道数、订阅 URL、节点表、延迟测试/排序、勾选复制和单节点复制；TCP/UDP 节点有协议标记，UDP 节点不参与 TCP 入口延迟测试（显示 UDP），但仍可按需建隧道；不再展示原始节点 CRUD、隧道创建或告警面板。API token 启用时面板在 401 后弹窗并把 token 存在 `sessionStorage`。
 - 实测：启动扫描 98 个节点时旧住宅表仍可展示；`/v1/residential` 返回 34 个去重住宅节点；通过 `127.0.0.1:31022` 首次 SOCKS5 连接约 9 秒建链并返回 `isResidential=true`；Base64 订阅可解码为全部住宅节点链接；带/不带 token 的 `/v1/residential` 分别为 200/401。
 
 ### 告警与出口 IP

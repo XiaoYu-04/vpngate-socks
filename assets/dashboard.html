@@ -136,6 +136,9 @@
       background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 800; letter-spacing: .04em;
     }
     .node-cell strong { display: block; font-size: 13px; }
+    .node-title { display: flex; align-items: center; gap: 6px; }
+    .proto { font-size: 9px; font-weight: 800; letter-spacing: .06em; padding: 2px 5px; border-radius: 5px; border: 1px solid var(--line); color: var(--muted); background: var(--panel-soft); }
+    .proto.udp { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 38%, var(--line)); background: var(--warn-soft); }
     .node-cell code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted); }
     .org { max-width: 230px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .org small { display: block; color: var(--muted); margin-top: 2px; }
@@ -148,6 +151,7 @@
     .latency { font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
     .latency.good { color: var(--accent); font-weight: 700; }
     .latency.bad { color: var(--danger); }
+    .latency.muted { color: var(--muted); }
     .row-actions { display: flex; gap: 6px; justify-content: flex-end; white-space: nowrap; }
     .empty { padding: 58px 20px; text-align: center; color: var(--muted); }
     .empty strong { display: block; color: var(--ink); font-size: 15px; margin-bottom: 8px; }
@@ -226,7 +230,7 @@
         <div class="table-head">
           <div>
             <h2>住宅节点</h2>
-            <p>仅显示通过住宅检测的节点。延迟为到节点入口的 TCP 测试，不是代理后的实际延迟。</p>
+            <p>仅显示通过住宅检测的节点。延迟为到节点入口的 TCP 测试；UDP 节点仍可代理，但不参与 TCP 测速。</p>
           </div>
           <div class="table-tools">
             <button class="btn small" id="copySelected" disabled>复制选中</button>
@@ -362,16 +366,27 @@
       return `${Math.floor(seconds / 86400)} 天前`;
     }
 
+    function isUdp(row) {
+      return String(row.node?.config?.proto || "").toLowerCase() === "udp";
+    }
+
+    function latencyRank(row) {
+      if (isUdp(row)) return 3;
+      const latency = state.latencies.get(row.node.meta.id);
+      if (latency == null) return 2;
+      if (latency < 0) return 1;
+      return 0;
+    }
+
     function renderRows() {
       const rows = [...state.rows];
       if (state.sortByLatency) {
         rows.sort((left, right) => {
-          const leftLatency = state.latencies.get(left.node.meta.id);
-          const rightLatency = state.latencies.get(right.node.meta.id);
-          if (leftLatency == null && rightLatency == null) return 0;
-          if (leftLatency == null) return 1;
-          if (rightLatency == null) return -1;
-          return leftLatency - rightLatency;
+          const leftRank = latencyRank(left);
+          const rightRank = latencyRank(right);
+          if (leftRank !== rightRank) return leftRank - rightRank;
+          if (leftRank !== 0) return 0;
+          return state.latencies.get(left.node.meta.id) - state.latencies.get(right.node.meta.id);
         });
       }
       $("#nodeRows").innerHTML = rows.map((row) => {
@@ -381,11 +396,16 @@
         const selected = state.selected.has(node.id);
         const fraud = check.fraud_score;
         const fraudClass = fraud != null && fraud >= 45 ? "fraud chip high" : "fraud chip";
-        const latencyText = latency == null ? "未测" : latency < 0 ? "失败" : `${Math.round(latency)} ms`;
-        const latencyClass = latency == null ? "latency" : latency < 0 ? "latency bad" : "latency good";
+        const udp = isUdp(row);
+        const proto = String(row.node?.config?.proto || "tcp").toLowerCase();
+        const latencyText = udp ? "UDP" : latency == null ? "未测" : latency < 0 ? "失败" : `${Math.round(latency)} ms`;
+        const latencyClass = udp ? "latency muted" : latency == null ? "latency" : latency < 0 ? "latency bad" : "latency good";
+        const testButton = udp
+          ? '<button class="btn small" disabled title="UDP 节点不支持 TCP 入口延迟测试">测延迟</button>'
+          : `<button class="btn small" data-latency="${escapeHtml(node.id)}">测延迟</button>`;
         return `<tr data-id="${escapeHtml(node.id)}">
           <td><input type="checkbox" class="row-check" data-id="${escapeHtml(node.id)}" ${selected ? "checked" : ""} aria-label="选择 ${escapeHtml(node.ip)}"></td>
-          <td><div class="node-cell"><div class="glyph">${escapeHtml(node.country_short)}</div><div><strong>${escapeHtml(node.country_long)}</strong><code>${escapeHtml(node.ip)}</code></div></div></td>
+          <td><div class="node-cell"><div class="glyph">${escapeHtml(node.country_short)}</div><div><div class="node-title"><strong>${escapeHtml(node.country_long)}</strong><span class="proto ${udp ? "udp" : ""}">${escapeHtml(proto.toUpperCase())}</span></div><code>${escapeHtml(node.ip)}</code></div></div></td>
           <td><code>${escapeHtml(check.egress_ip || "—")}</code></td>
           <td><div class="org" title="${escapeHtml(check.organization || "")}">${escapeHtml(check.organization || "—")}<small>AS${escapeHtml(check.asn ?? "—")}</small></div></td>
           <td><span class="${fraudClass}">${escapeHtml(fraud ?? "—")}</span></td>
@@ -393,7 +413,7 @@
           <td><span class="${latencyClass}">${latencyText}</span></td>
           <td><div class="row-actions">
             <button class="btn small" data-copy="${escapeHtml(node.id)}">复制单节点</button>
-            <button class="btn small" data-latency="${escapeHtml(node.id)}">测延迟</button>
+            ${testButton}
           </div></td>
         </tr>`;
       }).join("");
@@ -467,10 +487,15 @@
 
     async function testAll() {
       if (!state.rows.length) return;
+      const testable = state.rows.filter((row) => !isUdp(row));
+      if (!testable.length) {
+        toast("当前列表都是 UDP 节点，没有可测的 TCP 入口");
+        return;
+      }
       $("#testAll").disabled = true;
       $("#testAll").textContent = "测试中…";
       try {
-        await withConcurrency(state.rows, 6, async (row) => {
+        await withConcurrency(testable, 6, async (row) => {
           try {
             await testLatency(row.node.meta.id);
           } catch {
@@ -480,7 +505,8 @@
         });
         state.sortByLatency = true;
         renderRows();
-        toast("延迟测试完成，已按延迟排序");
+        const skipped = state.rows.length - testable.length;
+        toast(skipped ? `TCP 延迟测试完成；已跳过 ${skipped} 个 UDP 节点` : "延迟测试完成，已按延迟排序");
       } finally {
         $("#testAll").disabled = false;
         $("#testAll").textContent = "测延迟并排序";
