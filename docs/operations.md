@@ -115,7 +115,7 @@ M1 的 `tunnel up` 以 root 运行。建议把数据库放在 root 可写的目�
 
 ```bash
 DB=/var/lib/vpngate-socks/vpngate.db
-sudo vpngate-socks --db "$DB" serve --listen 127.0.0.1:8080
+sudo vpngate-socks --db "$DB" serve --listen 0.0.0.0:8080
 
 # 另一个终端
 curl -sS http://127.0.0.1:8080/healthz
@@ -127,9 +127,9 @@ curl -sS http://127.0.0.1:8080/v1/tunnels
 curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 ```
 
-- `serve` 默认只 bind `127.0.0.1:8080`；手动前台创建隧道需要 root，systemd 单元用专用用户 + caps；`/healthz`、`/v1/nodes` 不需要 root。
+- 示例/systemd 绑定 `0.0.0.0:8080`；如只需本机访问，改回 `127.0.0.1:8080`。手动前台创建隧道需要 root，systemd 单元用专用用户 + caps；`/healthz`、`/v1/nodes` 不需要 root。
 - 可选 `--api-token-file PATH`（`VPNGATE_SOCKS_API_TOKEN_FILE`）：启用后除 `/v1/pac` 外的 `/v1/*` 需要 `Authorization: Bearer <token>`，否则返回 401 + `WWW-Authenticate: Bearer`；`/healthz`、`/metrics`、`/dashboard`、`/` 和 `/v1/pac` 保持公开。token 只在启动时读取，轮换需重启。
-- 最多 8 个活跃隧道；slot/relay 端口自动分配；同一节点不重复活跃。
+- 最多 254 个活跃隧道（物理 slot 上限；不再限制 8 个）；slot/relay 端口自动分配；同一节点不重复活跃。
 - `POST` 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（默认 3600，1..86400）。
 - 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80`（HTTP 失败回退 443 CONNECT）；连续 2 次失败或 openvpn 退出后，黑名单当前节点 10 分钟并在同一 slot/relay 端口重建，最多 3 次。
 - API 记录包含 `last_used_at`、`exit_ip`、`health_failures`、`last_probe_at`、`last_error`、`rx_bytes`、`tx_bytes`；换节点期间 `state=starting`。
@@ -288,7 +288,7 @@ sudo iptables -C INPUT -i vg+ -j ACCEPT 2>/dev/null || \
 - `systemctl restart` 有活跃隧道时正常停止并清理；SIGKILL 主进程后 systemd 自动重启，无 netns/进程/iptables 残留。
 - `/metrics` 返回 `vpngate_socks_tunnels{state=...}`、创建/删除/探测计数和每隧道字节计数；`/v1/tunnels/{id}/logs` 返回 openvpn/agent 尾部日志。
 - 8 个隧道同时 running，8 个 SOCKS5 并发出口成功，42 次健康探测 0 失败；DELETE 后全部清理。
-- 控制面默认只 bind `127.0.0.1`。
+- systemd 示例 bind `0.0.0.0:8080`；如只需本机访问，改回 `127.0.0.1:8080`。
 
 待验收：
 
@@ -394,14 +394,14 @@ sudo ./target/release/vpngate-socks serve --instance b --slot-base 3 \
 中文界面。浏览器打开：
 
 ```text
-http://127.0.0.1:8080/dashboard
+http://<服务器IP>:8080/dashboard
 ```
 
 - `/` 会 307 重定向到 `/dashboard`；页面 HTML/CSS/JS 全部内嵌，无 CDN/外部资源。
 - 启动后立即在后台抓取全量节点，并以最多 6 个并发（不超过 `max_tunnels`）经真实隧道访问 `https://my.ippure.com/v1/info`；只把 `isResidential=true` 的节点写入 `node_checks`。之后每 24 小时自动扫描；面板“立即扫描”调用 `POST /v1/scan`，扫描期间保留上一轮住宅列表。
 - `/v1/residential` 返回住宅节点、出口 IP、ASN/组织、欺诈分、检测时间和本地端口；同一 IP 只保留一行。节点表支持扫描并发选择框（1..max-tunnels；下一轮扫描生效，当前进程内有效，重启回 CLI/env 默认）、独立“测延迟”（TCP 握手或 UDP OpenVPN 控制报文 RTT；只测速，不自动改排序）、排序字段下拉框（延迟/国家/欺诈分）和升降序箭头，默认按延迟升序、勾选和“复制选中”、单行“复制单节点”。UDP 节点会标记为 UDP，“测延迟”发送 OpenVPN 控制硬重置报文并测量响应 RTT；这不是 ICMP，也不影响它作为 OpenVPN UDP 节点经网关代理。
 - 每个住宅节点固定分配 `127.0.0.1:31000..31253` 的端口；端口映射存 SQLite `gateway_ports`，重启保持稳定。`serve` 启动时绑定整个端口段，但没有映射的端口直接关闭。
-- 面板订阅 URL 为 `http://127.0.0.1:8080/v1/subscription`，返回 Base64 编码的 `socks://127.0.0.1:<port>#<country>-<ip>` 列表，v2rayN 可一次导入全部住宅节点。注意：网关端口默认只 bind `127.0.0.1`；v2rayN 在另一台机器时需要把 31000–31253 转发到本机，或让 v2rayN 与 service 同机。当前没有把无认证 SOCKS 端口暴露到 LAN/公网；单节点链接来自 `/v1/nodes/{id}/subscription`。导入本身不建隧道；首次连接某端口时控制面才创建该节点隧道（最多 8 个，容量满 LRU 驱逐），再把它当普通 SOCKS5 转发。首次连接可能需要数秒到数十秒。
+- 面板提供 v2rayN 订阅 URL 与 Clash 订阅 URL；两者都使用请求 Host 生成节点地址（浏览器通过服务器 IP/域名访问时即该地址）。v2rayN 得到 Base64 SOCKS 链接，Clash 得到 YAML proxies/select/MATCH。订阅本身不建隧道；首次连接某端口时控制面才创建该节点隧道（最多 254 个，容量满 LRU 驱逐），再把它当普通 SOCKS5 转发。首次连接可能需要数秒到数十秒。`/v1/nodes/{id}/subscription` 是单节点链接。
 - 页面每 4 秒刷新 `/v1/scan/status`，每 15 秒刷新住宅列表，每 10 秒统计 `/v1/tunnels` 的 running 数量；不再有节点 CRUD、隧道创建/删除或告警面板。
 - 启用 API token 时 `/v1/residential`、`/v1/scan`、`/v1/subscription` 同样需要 token。面板收到 401 会弹窗索取并存入 `sessionStorage`；v2rayN 不能携带 Authorization，推荐在无 token 的 loopback 部署使用订阅 URL，或在面板“复制订阅内容”后手动导入。
 - 已实测：部署后 `/v1/residential` 返回 34 个去重住宅节点；通过端口 31022 首次 SOCKS5 连接约 9 秒建链，`my.ippure.com` 返回 `isResidential=true`；订阅 Base64 解码出全部链接；API token 下未认证 401、认证 200。
@@ -453,7 +453,7 @@ M3 已验收：
 
 ## 安全清单
 
-- M1/M2/M3/M4 relay（TCP+UDP）、住宅网关端口和 HTTP API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；M0 没有监听。
+- 当前 systemd 示例中 HTTP API、relay（TCP+UDP）和住宅网关端口 bind `0.0.0.0`，agent 只 bind veth 地址；M0 没有监听。住宅网关 SOCKS 端口没有认证，必须用防火墙/安全组限制来源；只允许本机时改回 `--listen 127.0.0.1:8080`。
 - SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用 SOCKS5 认证时禁用。HTTP API 可启用 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开；未启用 token 时不要暴露到 LAN/公网。token 不是 TLS，公网暴露仍需反向代理或防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
@@ -470,7 +470,7 @@ M3 已验收：
 | `CONNECTED` 但探测失败 | 节点限制探测目标、DNS 失败 | 换 probe fallback；检查 pushed DNS |
 | curl 返回宿主 IP | 默认路由/relay 绑定错误，kill switch 失效 | 立即停止隧道；检查 ns 路由和 relay 目标 |
 | 隧道建立但无流量 | NAT/FORWARD 规则缺失或被 Docker 覆盖 | M1 检查 per-slot 规则；M2 检查 `VPNGATE_SOCKS_NAT`/`VPNGATE_SOCKS_FWD` 顺序 |
-| API `409` | slot 已用、同一节点已活跃、达到 8 个上限 | 换 slot/node 或先 DELETE |
+| API `409` | slot 已用、同一节点已活跃、达到 254 个 slot 上限 | 换 slot/node 或先 DELETE |
 | API `504` | 启动/停止超时 | 检查 openvpn 日志和残留 netns；DELETE 重试 |
 | 端口冲突 | relay 端口被占用 | 换 slot/端口；启动失败要显式报错 |
 | M1 前台崩溃/清理失败 | 未收到 SIGINT/SIGTERM，或进程组未杀干净 | 手工杀 pgid，删除 `vg*` netns/veth 和 per-slot iptables 规则；M2 启动对账 |

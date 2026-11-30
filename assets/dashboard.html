@@ -105,7 +105,9 @@
     .subscription-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
     .subscription h2 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
     .subscription p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
-    .sub-row { display: flex; gap: 8px; }
+    .sub-row { display: flex; align-items: center; gap: 8px; }
+    .sub-row + .sub-row { margin-top: 8px; }
+    .sub-label { flex: none; width: 52px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .04em; }
     .sub-row input {
       flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
       background: var(--panel-soft); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
@@ -207,23 +209,28 @@
 
       <section class="stats">
         <div class="stat"><label>住宅节点</label><strong id="residentialCount">—</strong><small id="residentialNote">正在读取</small></div>
-        <div class="stat"><label>活跃隧道</label><strong id="activeCount">—</strong><small>最多 8 个</small></div>
+        <div class="stat"><label>活跃隧道</label><strong id="activeCount">—</strong><small>按需创建，不设 8 个上限</small></div>
         <div class="stat"><label>最近扫描</label><strong id="lastScan">—</strong><small id="lastScanNote">等待首次扫描</small></div>
       </section>
 
       <section class="subscription">
         <div class="subscription-head">
           <div>
-            <h2>v2rayN 聚合订阅</h2>
-            <p>一次导入全部住宅节点。节点按需启动，首次连接可能需要等待隧道建立。</p>
-          </div>
-          <div class="sub-actions">
-            <button class="btn small" id="copySubContent">复制订阅内容</button>
-            <button class="btn primary small" id="copySubUrl">复制订阅 URL</button>
+            <h2>聚合订阅</h2>
+            <p>一次导入全部住宅节点。订阅本身不建隧道；客户端选择并连接某个节点时才建立对应隧道。</p>
           </div>
         </div>
         <div class="sub-row">
-          <input id="subUrl" readonly spellcheck="false" aria-label="聚合订阅 URL">
+          <span class="sub-label">v2rayN</span>
+          <input id="subUrl" readonly spellcheck="false" aria-label="v2rayN 聚合订阅 URL">
+          <button class="btn small" id="copySubUrl">复制 URL</button>
+          <button class="btn small" id="copySubContent">复制内容</button>
+        </div>
+        <div class="sub-row">
+          <span class="sub-label">Clash</span>
+          <input id="clashUrl" readonly spellcheck="false" aria-label="Clash 聚合订阅 URL">
+          <button class="btn small" id="copyClashUrl">复制 URL</button>
+          <button class="btn small" id="copyClashContent">复制内容</button>
         </div>
         <div class="progress"><i id="progressBar"></i></div>
         <div class="scan-line"><span id="scanDetail">尚未扫描</span><span id="scanProgress"></span></div>
@@ -349,7 +356,9 @@
 
     function shareUri(row) {
       const name = `${row.node.meta.country_short}-${row.node.meta.ip}`;
-      return `socks://127.0.0.1:${row.port}#${encodeURIComponent(name)}`;
+      const host = location.hostname;
+      const uriHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+      return `socks://${uriHost}:${row.port}#${encodeURIComponent(name)}`;
     }
 
     function phaseLabel(phase) {
@@ -565,13 +574,22 @@
       }
     }
 
-    $("#copySubUrl").addEventListener("click", () => copy($("#subUrl").value, "订阅 URL 已复制"));
+    $("#copySubUrl").addEventListener("click", () => copy($("#subUrl").value, "v2rayN 订阅 URL 已复制"));
     $("#copySubContent").addEventListener("click", async () => {
       try {
         const response = await api("/v1/subscription");
-        await copy(await response.text(), "订阅内容已复制（Base64）");
+        await copy(await response.text(), "v2rayN 订阅内容已复制（Base64）");
       } catch (error) {
-        toast(`订阅读取失败：${error.message}`);
+        toast(`v2rayN 订阅读取失败：${error.message}`);
+      }
+    });
+    $("#copyClashUrl").addEventListener("click", () => copy($("#clashUrl").value, "Clash 订阅 URL 已复制"));
+    $("#copyClashContent").addEventListener("click", async () => {
+      try {
+        const response = await api("/v1/subscription/clash");
+        await copy(await response.text(), "Clash 订阅内容已复制（YAML）");
+      } catch (error) {
+        toast(`Clash 订阅读取失败：${error.message}`);
       }
     });
     $("#copySelected").addEventListener("click", () => {
@@ -663,6 +681,7 @@
 
     updateSortDirection();
     $("#subUrl").value = `${location.origin}/v1/subscription`;
+    $("#clashUrl").value = `${location.origin}/v1/subscription/clash`;
     loadStatus();
     loadRows();
     loadActive();

@@ -26,8 +26,8 @@ impl Instance {
         {
             bail!("instance name must be 1..32 chars of ASCII letters, digits, '-' or '_'");
         }
-        if !(1..=8).contains(&max_tunnels) {
-            bail!("max_tunnels must be between 1 and 8");
+        if !(1..=254).contains(&max_tunnels) {
+            bail!("max_tunnels must be between 1 and 254");
         }
         if slot_base == 0 || usize::from(slot_base) + max_tunnels - 1 > 254 {
             bail!("slot range must be within 1..=254");

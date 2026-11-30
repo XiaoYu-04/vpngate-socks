@@ -41,8 +41,8 @@ pub enum Command {
         #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")]
         listen: String,
 
-        /// Maximum concurrent tunnels (1..=8)
-        #[arg(long, default_value_t = 8, value_name = "N")]
+        /// Maximum concurrent tunnels (1..=254; 254 is effectively unlimited)
+        #[arg(long, default_value_t = 254, value_name = "N")]
         max_tunnels: usize,
 
         /// Concurrent residential checks per scan (1..=8, capped by max-tunnels)

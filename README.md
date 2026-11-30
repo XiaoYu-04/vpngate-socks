@@ -4,9 +4,9 @@
 
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
-- **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（最多 8）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
+- **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（可配置至 254）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
 - **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
-- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个本地 SOCKS 端口（`127.0.0.1:31000..31253`），首次连接才启动对应隧道，最多 8 个活跃，LRU 驱逐。支持 v2rayN Base64 聚合订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
+- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个 SOCKS 端口（`31000..31253`；绑定地址跟随 `--listen`），订阅或导入本身不建隧道，客户端选择并连接某个端口时才启动对应隧道；取消 8 个上限，物理上限为 254 个 slot。支持 v2rayN Base64 聚合订阅、Clash YAML 订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
 
 ## 状态
 
@@ -18,9 +18,9 @@
 | M3 | UDP ASSOCIATE、RFC1929、PAC、预热、面板、告警、多实例、API 认证 | 已完成 |
 | M4 | 自动住宅扫描、按需 SOCKS 网关、v2rayN 订阅、住宅面板 | 已完成 |
 
-M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 8 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。节点选择使用进程内 EWMA 成功率评分；HTTP API 可用 bearer token 保护。
+M1 每次进程只管理一个隧道，Ctrl-C 或 SIGTERM 退出；M2 的 `serve` 常驻管理最多 254 个隧道，提供 HTTP create/list/delete/logs、Prometheus metrics、TTL 回收、健康探测/自动换节点、LRU 淘汰和启动对账。systemd 单元在 `packaging/vpngate-socks.service`；8 并发已实测。节点选择使用进程内 EWMA 成功率评分；HTTP API 可用 bearer token 保护。
 
-设计决策：外置 `openvpn` 二进制、每隧道一个 netns、支持 TCP CONNECT + IPv4 UDP ASSOCIATE、可选 RFC1929、启动时可预热 top-N 国家、8 个并发隧道（M2）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
+设计决策：外置 `openvpn` 二进制、每隧道一个 netns、支持 TCP CONNECT + IPv4 UDP ASSOCIATE、可选 RFC1929、启动时可预热 top-N 国家、按需隧道（物理上限 254 个 slot）、systemd 部署（M2）。理由见 [docs/architecture.md](docs/architecture.md)。
 
 ## 快速开始
 
@@ -66,7 +66,7 @@ M2 控制面（当前部分）：
 
 ```bash
 sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
-  serve --listen 127.0.0.1:8080
+  serve --listen 0.0.0.0:8080
 
 # 另一个终端
 curl -sS http://127.0.0.1:8080/healthz
@@ -89,7 +89,7 @@ curl -sS -X DELETE http://127.0.0.1:8080/v1/tunnels/t1
 
 ```bash
 DB=/var/lib/vpngate-socks/vpngate.db
-sudo ./target/release/vpngate-socks --db "$DB" serve --listen 127.0.0.1:8080
+sudo ./target/release/vpngate-socks --db "$DB" serve --listen 0.0.0.0:8080
 
 # 扫描状态（首次约 10–15 分钟，期间面板保留上一轮结果）
 curl -sS http://127.0.0.1:8080/v1/scan/status
@@ -100,11 +100,12 @@ curl -sS http://127.0.0.1:8080/v1/residential | jq
 # v2rayN 聚合订阅 URL；单节点链接见 /v1/nodes/{id}/subscription
 curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 # socks://127.0.0.1:31022#AE-2.50.202.231
+# Clash YAML: http://127.0.0.1:8080/v1/subscription/clash
 ```
 
-打开 `http://127.0.0.1:8080/dashboard` 可看扫描进度、住宅表、延迟排序和订阅复制。首次连接某个 `310xx` 端口才会建立对应隧道，最多 8 个活跃；扫描期间或旧节点失效时端口可能暂时不可用。
+打开 `http://<服务器IP>:8080/dashboard` 可看扫描进度、住宅表、延迟排序和订阅复制。订阅不建隧道；客户端选择并连接某个 `310xx` 端口时才建立对应隧道，最多 254 个物理 slot；扫描期间或旧节点失效时端口可能暂时不可用。
 
-> 网关端口默认只 bind `127.0.0.1`。v2rayN 如果运行在另一台机器，订阅里的 `127.0.0.1:310xx` 会指向那台机器；需要把 31000–31253 端口转发到本机（或运行 v2rayN 在同一台机）。当前没有把无认证 SOCKS 端口暴露到 LAN/公网。
+> 当前 systemd 单元监听 `0.0.0.0:8080`，网关端口也绑定 `0.0.0.0`。订阅链接使用请求的 Host（浏览器访问服务器 IP/域名时即服务器地址）。这些端口是无认证 SOCKS，必须用防火墙/安全组限制来源；不要把 31000–31253 直接暴露给不可信网络。若只允许本机访问，改回 `--listen 127.0.0.1:8080`。
 
 ## CLI
 
@@ -151,7 +152,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 | 选项 | 说明 |
 |---|---|
 | `--listen ADDR` | 默认 `127.0.0.1:8080` |
-| `--max-tunnels N` | 1..8，默认 8 |
+| `--max-tunnels N` | 1..254，默认 254；254 即物理 slot 上限 |
 | `--scan-concurrency N` | 住宅扫描并发，默认 6，1..8 且不超过 max-tunnels；也可用 `VPNGATE_SOCKS_SCAN_CONCURRENCY` |
 | `--auth-file PATH` | 可选 RFC1929 credentials；也可用 `VPNGATE_SOCKS_AUTH_FILE` |
 | `--pac-file PATH` | 可选 PAC 规则 JSON；也可用 `VPNGATE_SOCKS_PAC_FILE` |
@@ -177,6 +178,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 | `POST /v1/scan` | 立即启动一次抓取 + 住宅扫描（异步） |
 | `POST /v1/scan/concurrency` | 设置扫描并发数，body `{"value":1..8}`；下一轮扫描生效 |
 | `GET /v1/subscription` | 全部住宅节点的 Base64 SOCKS 聚合订阅（v2rayN 可直接导入） |
+| `GET /v1/subscription/clash` | 全部住宅节点的 Clash YAML 订阅（proxies + select 组 + MATCH 规则） |
 | `GET /v1/nodes/{id}/subscription` | 单节点 SOCKS 分享链接（`text/plain`） |
 | `GET /v1/nodes/{id}/latency` | 到节点 IP:端口的 TCP 连接耗时（返回 `latency_ms` 或 `error`） |
 | `GET /v1/vpngate/latency` | 本服务器到 VPN Gate API 的 HTTPS 首字节耗时（含 DNS/TCP/TLS） |
@@ -196,7 +198,7 @@ curl -H "Authorization: Bearer $(sudo cat /etc/vpngate-socks/api.token)" \
   http://127.0.0.1:8080/v1/tunnels
 ```
 
-`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 8 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`last_used_at`/`exit_ip`/`health_failures`/`last_probe_at`/`last_error`/`rx_bytes`/`tx_bytes`。TTL 到期的隧道由后台 reaper 停止并清理。
+`POST` body 支持 `node_id` 或 `country`，可选 `proto`、`slot`、`ttl_sec`（1..86400，默认 3600）。最多 254 个并发隧道，slot/relay 端口自动分配；响应包含 `created_at`/`expires_at`/`last_used_at`/`exit_ip`/`health_failures`/`last_probe_at`/`last_error`/`rx_bytes`/`tx_bytes`。TTL 到期的隧道由后台 reaper 停止并清理。
 
 健康探测每 10 秒通过 ns 内 agent 读取 `api.ipify.org:80` 的出口 IP（HTTP 失败时回退到 443 CONNECT）。每次探测结果更新进程内 EWMA 成功率（`alpha=0.3`，初值 `0.5`）；按 `country` 选节点和换节点时优先选择当前分数最高的候选（仍受 API 排序和 100 个候选上限约束）。连续 2 次失败或 openvpn 退出时：把当前节点加入 10 分钟黑名单，在同一 slot/relay 端口上重建，最多尝试 3 个替代节点；换节点期间 API `state` 为 `starting`，成功后恢复 `running`，客户端端口不变。
 
@@ -229,9 +231,9 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 节点预热：`serve --prewarm 2` 启动后按缓存节点数选择 top-2 国家，每国创建一个隧道（也可 `--prewarm-country JP,US` 指定）；预热最多占 `--max-tunnels`，不驱逐已有隧道。每个国家最多尝试 3 个节点，失败节点进入 10 分钟黑名单。预热隧道就是普通 `t1...` 隧道，可直接通过 `GET /v1/tunnels` 或 PAC 使用。
 
-控制台：浏览器打开 `http://127.0.0.1:8080/dashboard`（`/` 自动重定向）。新面板只保留住宅节点池：扫描进度、住宅节点数、活跃隧道数、聚合订阅 URL、节点表（国家/IP、出口 IP、ASN/组织、欺诈分、本地端口、延迟）、扫描并发选择框（面板修改当前进程生效，重启回 CLI/env 默认）、“测延迟”（只测速，不自动改变顺序）、排序字段下拉框（延迟/国家/欺诈分）和升降序箭头，默认按延迟升序、“复制选中”和单行“复制单节点”；UDP 节点标记为 UDP；测延迟时发送 OpenVPN 控制硬重置报文并计算响应 RTT，TCP 节点仍用 TCP 握手。页面每 4 秒刷新扫描状态、每 15 秒刷新住宅列表；不再展示原始节点 CRUD 或隧道管理表单。输入框中的订阅 URL 可直接导入 v2rayN；首次连接某个端口时服务才启动对应隧道，客户端需等待建链。启用 API token 时订阅/列表接口同样受保护；此时可在面板点击“复制订阅内容”后手动导入，或仅在本机无 token 部署使用 URL。
+控制台：浏览器打开 `http://<服务器IP>:8080/dashboard`（`/` 自动重定向）。新面板只保留住宅节点池：扫描进度、住宅节点数、活跃隧道数、聚合订阅 URL、节点表（国家/IP、出口 IP、ASN/组织、欺诈分、本地端口、延迟）、扫描并发选择框（面板修改当前进程生效，重启回 CLI/env 默认）、“测延迟”（只测速，不自动改变顺序）、排序字段下拉框（延迟/国家/欺诈分）和升降序箭头，默认按延迟升序、“复制选中”和单行“复制单节点”；UDP 节点标记为 UDP；测延迟时发送 OpenVPN 控制硬重置报文并计算响应 RTT，TCP 节点仍用 TCP 握手。页面每 4 秒刷新扫描状态、每 15 秒刷新住宅列表；不再展示原始节点 CRUD 或隧道管理表单。输入框中的订阅 URL 可直接导入 v2rayN；首次连接某个端口时服务才启动对应隧道，客户端需等待建链。启用 API token 时订阅/列表接口同样受保护；此时可在面板点击“复制订阅内容”后手动导入，或仅在本机无 token 部署使用 URL。
 
-住宅网关：`GET /v1/residential` 从 `node_checks` 读取最近一轮扫描，过滤 `residential=1`；同一 IP 的多个节点只保留一个。端口映射持久化在 `gateway_ports`，首次扫描/新节点自动分配 31000..31253；启动时 `serve` 为整个端口段建立本地 listener，但只在有端口映射时工作。`GET /v1/subscription` 返回 Base64 编码的 `socks://127.0.0.1:<port>#<country>-<ip>` 列表，v2rayN 一次导入全部住宅节点。首次使用端口时，控制面用该节点创建普通隧道（最多 8 个，LRU 驱逐），再双向转发到隧道的 SOCKS5 relay；隧道 TTL 默认 3600 秒，网关连接会刷新 LRU。
+住宅网关：`GET /v1/residential` 从 `node_checks` 读取最近一轮扫描，过滤 `residential=1`；同一 IP 的多个节点只保留一个。端口映射持久化在 `gateway_ports`，首次扫描/新节点自动分配 31000..31253；启动时 `serve` 为整个端口段建立本地 listener，但只在有端口映射时工作。`GET /v1/subscription` 返回 Base64 编码的 `socks://<Host>:<port>#<country>-<ip>` 列表，v2rayN 一次导入全部住宅节点；`GET /v1/subscription/clash` 返回 Clash YAML（proxies + select 组 + MATCH 规则）。订阅本身不建隧道；首次使用端口时，控制面用该节点创建普通隧道（最多 254 个，容量满 LRU 驱逐），再双向转发到隧道的 SOCKS5 relay；隧道 TTL 默认 3600 秒，网关连接会刷新 LRU。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽、出口 IP 变化和 `exit_ip_mismatch`。健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测到出口 IP 时若与节点 IP 不同，发 `exit_ip_mismatch`（warning），提示节点侧可能是 NAT，不判失败；后续变化发 `exit_ip_changed`。HTTP 探测失败会回退到 443 CONNECT 健康检查。
 
@@ -305,7 +307,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 60 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护、住宅检测表与稳定网关端口分配。住宅扫描和按需网关已做真实链路验证：`/v1/residential` 返回 34 个住宅节点，端口 31022 首次连接约 9 秒建立隧道并返回 `isResidential=true`，订阅 Base64 可解码，鉴权接口 401/200 正常。
+当前 61 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护、住宅检测表与稳定网关端口分配。住宅扫描和按需网关已做真实链路验证：`/v1/residential` 返回 34 个住宅节点，端口 31022 首次连接约 9 秒建立隧道并返回 `isResidential=true`，订阅 Base64 可解码，鉴权接口 401/200 正常。
 
 ## 文档
 
@@ -317,7 +319,7 @@ cargo test
 
 M0 没有网络监听，也不会执行节点配置。M1/M2/M3/M4：
 
-- relay/API 默认只 bind `127.0.0.1`，agent 只 bind veth 地址；SOCKS5 可启用 RFC1929，HTTP API 可启用 bearer token。未启用 token 时不要暴露到 LAN/公网；`/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开。
+- 当前 systemd 示例 bind `0.0.0.0:8080`，网关 SOCKS 端口也 bind `0.0.0.0`；agent 只 bind veth 地址。SOCKS5 可启用 RFC1929，HTTP API 可启用 bearer token；网关端口本身没有认证，必须用防火墙/安全组限制来源，未启用 token 时不要暴露 dashboard。`/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开。
 - 公共节点不可信：出口能看到流量元数据、明文 HTTP/DNS、SNI，能注入/钓鱼；HTTPS 内容仍是端到端加密，但不要把公共节点当匿名或可信出口。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。
 - VPN Gate 是志愿者实验项目；商用或滥用可能违反其条款，并受当地法律约束。

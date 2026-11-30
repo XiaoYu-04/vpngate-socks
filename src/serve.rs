@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{
-    HeaderValue, StatusCode, header::AUTHORIZATION, header::CACHE_CONTROL, header::CONTENT_TYPE,
-    header::WWW_AUTHENTICATE,
+    HeaderMap, HeaderValue, StatusCode, header::AUTHORIZATION, header::CACHE_CONTROL,
+    header::CONTENT_TYPE, header::HOST, header::WWW_AUTHENTICATE, uri::Authority,
 };
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -71,8 +71,8 @@ pub async fn run(
     slot_base: u8,
     api_token_file: Option<PathBuf>,
 ) -> Result<()> {
-    if !(1..=8).contains(&max_tunnels) {
-        bail!("max_tunnels must be between 1 and 8");
+    if !(1..=254).contains(&max_tunnels) {
+        bail!("max_tunnels must be between 1 and 254");
     }
     if !(1..=8).contains(&scan_concurrency) {
         bail!("scan_concurrency must be between 1 and 8");
@@ -134,7 +134,7 @@ pub async fn run(
     if let Err(error) = refresh_gateway_ports(&state).await {
         tracing::warn!(%error, "gateway port assignment failed");
     }
-    start_gateway(state.clone()).await;
+    start_gateway(state.clone(), listen.ip()).await;
     let app = router(state.clone()).layer(middleware::from_fn_with_state(
         state.clone(),
         require_api_token,
@@ -283,6 +283,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/nodes/{id}/latency", get(node_latency))
         .route("/v1/vpngate/latency", get(vpngate_latency))
         .route("/v1/subscription", get(subscription))
+        .route("/v1/subscription/clash", get(clash_subscription))
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
         .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
@@ -327,7 +328,7 @@ impl Default for ScanStatus {
             completed: 0,
             residential: 0,
             concurrency: 6,
-            max_tunnels: 8,
+            max_tunnels: 254,
             current: None,
             last_run_at: None,
             last_error: None,
@@ -1023,10 +1024,10 @@ async fn refresh_gateway_ports(state: &AppState) -> Result<HashMap<String, u16>>
     Ok(mapping)
 }
 
-async fn start_gateway(state: AppState) {
+async fn start_gateway(state: AppState, bind: IpAddr) {
     for offset in 0..GATEWAY_PORT_COUNT {
         let port = GATEWAY_PORT_START + offset;
-        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+        let listener = match TcpListener::bind(SocketAddr::new(bind, port)).await {
             Ok(listener) => listener,
             Err(error) => {
                 tracing::warn!(port, %error, "gateway port bind failed");
@@ -1264,9 +1265,31 @@ fn share_fragment(value: &str) -> String {
     encoded
 }
 
-fn share_uri(port: u16, node: &NodeRow) -> String {
+fn advertised_host(headers: &HeaderMap) -> String {
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok())
+        .map(|authority| authority.host().to_owned())
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
+fn uri_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn share_uri(port: u16, node: &NodeRow, host: &str) -> String {
     let name = format!("{}-{}", node.meta.country_short, node.meta.ip);
-    format!("socks://127.0.0.1:{port}#{}", share_fragment(&name))
+    format!(
+        "socks://{}:{port}#{}",
+        uri_host(host),
+        share_fragment(&name)
+    )
 }
 
 async fn residential_share_rows(
@@ -1317,11 +1340,15 @@ async fn residential_share_rows(
     .map_err(ApiError::internal)
 }
 
-async fn subscription(State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let rows = residential_share_rows(&state).await?;
+    let host = advertised_host(&headers);
     let body = rows
         .iter()
-        .map(|(node, _, port)| share_uri(*port, node))
+        .map(|(node, _, port)| share_uri(*port, node, &host))
         .collect::<Vec<_>>()
         .join("\n");
     let encoded = BASE64_STANDARD.encode(body);
@@ -1336,16 +1363,61 @@ async fn subscription(State(state): State<AppState>) -> Result<Response, ApiErro
     Ok(response)
 }
 
+async fn clash_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let rows = residential_share_rows(&state).await?;
+    let host = advertised_host(&headers);
+    let mut body = if rows.is_empty() {
+        String::from("proxies: []\n")
+    } else {
+        String::from("proxies:\n")
+    };
+    let mut names = Vec::new();
+    for (node, _, port) in &rows {
+        let name = format!("{}-{}", node.meta.country_short, node.meta.ip);
+        body.push_str(&format!(
+            "  - name: {}\n    type: socks5\n    server: {}\n    port: {port}\n    udp: false\n",
+            yaml_string(&name),
+            yaml_string(&host)
+        ));
+        names.push(name);
+    }
+    if !names.is_empty() {
+        body.push_str("proxy-groups:\n  - name: \"住宅节点\"\n    type: select\n    proxies:\n");
+        for name in &names {
+            body.push_str(&format!("      - {}\n", yaml_string(name)));
+        }
+        body.push_str("rules:\n  - \"MATCH,住宅节点\"\n");
+    }
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/yaml; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
 async fn node_subscription(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let rows = residential_share_rows(&state).await?;
+    let host = advertised_host(&headers);
     let (node, _, port) = rows
         .into_iter()
         .find(|(node, _, _)| node.meta.id == id)
         .ok_or_else(|| ApiError::not_found(format!("residential node {id} not found")))?;
-    let mut response = share_uri(port, &node).into_response();
+    let mut response = share_uri(port, &node, &host).into_response();
     response.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -2834,6 +2906,17 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn derives_subscription_host_from_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("203.0.113.10:8080"));
+        assert_eq!(advertised_host(&headers), "203.0.113.10");
+        assert_eq!(uri_host("203.0.113.10"), "203.0.113.10");
+        assert_eq!(uri_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(uri_host("[2001:db8::1]"), "[2001:db8::1]");
+        assert_eq!(advertised_host(&HeaderMap::new()), "127.0.0.1");
+    }
 
     #[test]
     fn builds_and_checks_openvpn_hard_reset_probe_packets() {
