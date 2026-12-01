@@ -111,8 +111,8 @@ M2 当前验收：
 - [x] 扫描期间保留上一轮结果；`/v1/scan/status` 暴露进度；并发可通过 CLI/env 或面板调整
 - [x] 住宅节点按 IP 去重；`/v1/residential` 返回出口 IP、ASN、组织、欺诈分和本地端口
 - [x] `gateway_ports` 持久化 31000..31253 稳定端口；绑定整个端口段，无映射端口关闭
-- [x] 首次连接按需建隧道（取消 8 个限制，最多 254 个 slot，LRU 驱逐），TCP 双向转发到隧道 SOCKS5；TTL 3600
-- [x] v2rayN/Clash SOCKS 订阅、VLESS TCP 订阅（32000..32253）和单节点分享链接
+- [x] 面板选择并连接节点后才建隧道（取消 8 个限制，最多 254 个 slot，LRU 驱逐），TCP 双向转发到隧道 SOCKS5；TTL 3600
+- [x] v2rayN/Clash SOCKS/VLESS 订阅（仅 running 节点）和单节点分享链接
 - [x] 新中文住宅面板：扫描进度、住宅表、延迟测试/排序、勾选/单节点复制、订阅 URL/内容、Token
 - [x] 实测：住宅列表 34 条、端口 31022 首次连接约 9 秒、订阅可解码、API token 401/200
 - [x] 62 个测试；fmt/clippy

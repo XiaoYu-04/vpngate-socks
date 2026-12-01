@@ -35,7 +35,7 @@ v1 非目标：
 | 部署 | Linux；M1 root 前台，M2 systemd | netns 需要 `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` |
 | 规模 | M1 前台单隧道；M2 8 个并发；M3 启动预热 top-N 国家、多实例 | 先验证稳定性；M2 按需创建，M3 可选预热/分片 |
 | 多实例 | 独立实例名、全局 slot 区间、运行目录 | 地址/netns/端口/NAT 由 slot 派生，不共享 slot |
-| 住宅网关 | 每住宅节点固定 SOCKS/VLESS 端口，首次连接按需建隧道；取消 8 个上限 | v2rayN/Clash 一次导入全部节点；VLESS 是 TCP/UDP 无关的本地入口，不改变底层 OpenVPN 节点 |
+| 住宅网关 | 每住宅节点固定 SOCKS/VLESS 端口；面板选择并连接后才建隧道；取消 8 个上限 | 用户显式选择节点；订阅只含 running 节点；VLESS 不改变底层 OpenVPN 节点 |
 | 住宅检测 | 启动 + 每 24 小时经真实隧道请求 ippure | 只保留 `isResidential=true`；检测结果持久化，扫描期间保留旧列表 |
 | 协议 | TCP CONNECT + IPv4 UDP ASSOCIATE；可选 RFC1929；动态 PAC；可选 API token | UDP/认证/PAC/API token 已实现 |
 
@@ -185,7 +185,7 @@ M1 的 `tunnel up`、M2 的 `serve` 和 M3 的 UDP/认证数据面共用图中�
 - 检测成功时 `residential = isResidential`，保存出口 IP、国家、ASN、组织、欺诈分；失败记录 `reachable=false` 和错误。控制台只从 `/v1/residential` 读取 `residential=1` 且仍在 `nodes` 中的行，并按 IP 去重。
 - `gateway_ports` 为每个住宅节点分配 `31000..31253` 的稳定端口；启动/扫描中/扫描结束都会刷新映射。`serve` 在启动时绑定整个端口段（127.0.0.1），每个 listener 按当前端口映射查节点。
 - 首次有客户端连到某端口时，`gateway_endpoint` 在 `create_lock` 下复用该节点 running 隧道或创建新隧道（TTL 3600，容量满时 LRU 驱逐），客户端字节被双向转发到隧道的 SOCKS5 relay。一次导入 62 个节点不会预先启动 62 条隧道。
-- `GET /v1/subscription` 输出 Base64 编码的换行分隔 `socks://<Host>:<port>#<country>-<ip>`；`GET /v1/subscription/clash` 输出 Clash YAML（proxies + select 组 + MATCH）；`GET /v1/subscription/vless` 输出 VLESS TCP 链接，`GET /v1/subscription/clash-vless` 输出 VLESS Clash YAML；`GET /v1/nodes/{id}/subscription` 输出单节点链接。Host 取自 HTTP 请求，v2rayN/Clash 可分别导入。
+- `GET /v1/subscription` 输出 Base64 编码的换行分隔 `socks://<Host>:<port>#<country>-<ip>`（仅 running）；`GET /v1/subscription/clash` 输出 Clash YAML（proxies + select 组 + MATCH）；`GET /v1/subscription/vless` 输出 VLESS TCP 链接，`GET /v1/subscription/clash-vless` 输出 VLESS Clash YAML；`GET /v1/nodes/{id}/subscription` 输出单节点链接。Host 取自 HTTP 请求，v2rayN/Clash 可分别导入。
 - `GET /dashboard` 返回重写后的中文 `assets/dashboard.html`（编译时嵌入，无外部资源）：只显示住宅节点池、扫描进度、活跃隧道数、订阅 URL、节点表、独立“测延迟”动作与排序字段/升降序箭头（默认延迟升序）、勾选复制和单节点复制；TCP/UDP 节点有协议标记；TCP 节点用 TCP 握手测入口延迟，UDP 节点发送 OpenVPN `P_CONTROL_HARD_RESET_CLIENT_V2` 控制报文并测量 server reset 响应 RTT；不再展示原始节点 CRUD、隧道创建或告警面板。API token 启用时面板在 401 后弹窗并把 token 存在 `sessionStorage`。
 - 实测：启动扫描 98 个节点时旧住宅表仍可展示；`/v1/residential` 返回 34 个去重住宅节点；通过 `127.0.0.1:31022` 首次 SOCKS5 连接约 9 秒建链并返回 `isResidential=true`；Base64 订阅可解码为全部住宅节点链接；带/不带 token 的 `/v1/residential` 分别为 200/401。
 

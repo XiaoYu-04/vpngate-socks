@@ -6,7 +6,7 @@
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（可配置至 254）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
 - **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
-- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个 SOCKS 端口（`31000..31253`）和可选的 VLESS 端口（`32000..32253`；绑定地址跟随 `--listen`），订阅或导入本身不建隧道，客户端选择并连接某个端口时才启动对应隧道；取消 8 个上限，物理上限为 254 个 slot。支持 v2rayN/Clash 的 SOCKS 订阅、VLESS 订阅和单节点分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
+- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个 SOCKS 端口（`31000..31253`）和可选的 VLESS 端口（`32000..32253`；绑定地址跟随 `--listen`），面板选择节点并点击连接后才启动对应隧道；订阅只包含当前已连接的节点；取消 8 个上限，物理上限为 254 个 slot。支持 v2rayN/Clash 的 SOCKS/VLESS 订阅（只含已连接节点）和单节点分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
 
 ## 状态
 
@@ -103,7 +103,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 # Clash YAML: http://127.0.0.1:8080/v1/subscription/clash
 ```
 
-打开 `http://<服务器IP>:8080/dashboard` 可看扫描进度、住宅表、延迟排序和订阅复制。订阅不建隧道；客户端选择并连接某个 `310xx` 端口时才建立对应隧道，最多 254 个物理 slot；扫描期间或旧节点失效时端口可能暂时不可用。
+打开 `http://<服务器IP>:8080/dashboard` 可看扫描进度、住宅表、延迟排序和订阅复制。勾选节点后点“连接选中”（或单行“连接”）才建隧道；订阅只包含已连接节点。最多 254 个物理 slot；扫描期间或旧节点失效时端口可能暂时不可用。
 
 > 当前 systemd 单元监听 `0.0.0.0:8080`，SOCKS/VLESS 网关端口也绑定 `0.0.0.0`。订阅链接使用请求的 Host（浏览器访问服务器 IP/域名时即服务器地址）。这些端口没有认证；VLESS 仅靠 UUID、无 TLS，必须用防火墙/安全组限制来源；不要把 31000–31253 直接暴露给不可信网络。若只允许本机访问，改回 `--listen 127.0.0.1:8080`。
 
@@ -236,7 +236,7 @@ sudo ./target/release/vpngate-socks --db /var/lib/vpngate-socks/vpngate.db \
 
 控制台：浏览器打开 `http://<服务器IP>:8080/dashboard`（`/` 自动重定向）。新面板只保留住宅节点池：扫描进度、住宅节点数、活跃隧道数、聚合订阅 URL、节点表（国家/IP、出口 IP、ASN/组织、欺诈分、本地端口、延迟）、扫描并发选择框（面板修改当前进程生效，重启回 CLI/env 默认）、“测延迟”（只测速，不自动改变顺序）、排序字段下拉框（延迟/国家/欺诈分）和升降序箭头，默认按延迟升序、“复制选中”和单行“复制单节点”；UDP 节点标记为 UDP；测延迟时发送 OpenVPN 控制硬重置报文并计算响应 RTT，TCP 节点仍用 TCP 握手。页面每 4 秒刷新扫描状态、每 15 秒刷新住宅列表；不再展示原始节点 CRUD 或隧道管理表单。输入框中的订阅 URL 可直接导入 v2rayN；首次连接某个端口时服务才启动对应隧道，客户端需等待建链。启用 API token 时订阅/列表接口同样受保护；此时可在面板点击“复制订阅内容”后手动导入，或仅在本机无 token 部署使用 URL。
 
-住宅网关：`GET /v1/residential` 从 `node_checks` 读取最近一轮扫描，过滤 `residential=1`；同一 IP 的多个节点只保留一个。端口映射持久化在 `gateway_ports`，首次扫描/新节点自动分配 31000..31253；启动时 `serve` 为整个端口段建立本地 listener，但只在有端口映射时工作。`GET /v1/subscription` 返回 Base64 编码的 `socks://<Host>:<port>#<country>-<ip>` 列表，v2rayN 一次导入全部住宅节点；`GET /v1/subscription/clash` 返回 Clash YAML（proxies + select 组 + MATCH 规则）。订阅本身不建隧道；首次使用端口时，控制面用该节点创建普通隧道（最多 254 个，容量满 LRU 驱逐），再双向转发到隧道的 SOCKS5 relay；隧道 TTL 默认 3600 秒，网关连接会刷新 LRU。
+住宅网关：`GET /v1/residential` 从 `node_checks` 读取最近一轮扫描，过滤 `residential=1`；同一 IP 的多个节点只保留一个。端口映射持久化在 `gateway_ports`，首次扫描/新节点自动分配 31000..31253；启动时 `serve` 为整个端口段建立本地 listener，但只在有端口映射时工作。`GET /v1/subscription` 返回 Base64 编码的 `socks://<Host>:<port>#<country>-<ip>` 列表，仅包含当前 running 的已连接节点；`GET /v1/subscription/clash` 返回 Clash YAML（proxies + select 组 + MATCH 规则）。订阅本身不建隧道；从面板连接节点后，控制面创建普通隧道（最多 254 个，容量满 LRU 驱逐），再双向转发到隧道的 SOCKS5 relay；隧道 TTL 默认 3600 秒，网关连接会刷新 LRU。
 
 告警：`/v1/alerts` 保留最近 200 条，包含健康失败达到阈值、换节点/换节点耗尽、节点启动失败、容量淘汰/阻塞、prewarm 耗尽、出口 IP 变化和 `exit_ip_mismatch`。健康探测经 `api.ipify.org:80` 读取出口 IP；首次观测到出口 IP 时若与节点 IP 不同，发 `exit_ip_mismatch`（warning），提示节点侧可能是 NAT，不判失败；后续变化发 `exit_ip_changed`。HTTP 探测失败会回退到 443 CONNECT 健康检查。
 

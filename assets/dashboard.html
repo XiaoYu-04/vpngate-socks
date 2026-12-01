@@ -157,6 +157,12 @@
     .latency.good { color: var(--accent); font-weight: 700; }
     .latency.bad { color: var(--danger); }
     .latency.muted { color: var(--muted); }
+    .conn-state { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; white-space: nowrap; color: var(--muted); }
+    .conn-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--line); }
+    .conn-state.running { color: var(--accent); font-weight: 700; }
+    .conn-state.running::before { background: var(--accent); }
+    .conn-state.starting { color: var(--warn); }
+    .conn-state.starting::before { background: var(--warn); }
     .row-actions { display: flex; gap: 6px; justify-content: flex-end; white-space: nowrap; }
     .empty { padding: 58px 20px; text-align: center; color: var(--muted); }
     .empty strong { display: block; color: var(--ink); font-size: 15px; margin-bottom: 8px; }
@@ -217,7 +223,7 @@
         <div class="subscription-head">
           <div>
             <h2>聚合订阅</h2>
-            <p>一次导入全部住宅节点。订阅本身不建隧道；客户端选择并连接某个节点时才建立对应隧道。</p>
+            <p>只包含当前已连接的节点。先在下方选择节点并点击“连接选中”，再复制/更新订阅。</p>
           </div>
         </div>
         <div class="sub-row">
@@ -275,6 +281,8 @@
               </select>
             </label>
             <button class="btn small sort-direction" id="sortDirection" title="升序" aria-label="切换排序方向">↑</button>
+            <button class="btn small primary" id="connectSelected" disabled>连接选中</button>
+            <button class="btn small" id="disconnectSelected" disabled>断开选中</button>
             <button class="btn small" id="copySelected" disabled>复制选中</button>
             <button class="btn small" id="testAll">测延迟</button>
           </div>
@@ -290,6 +298,7 @@
                 <th>欺诈分</th>
                 <th>端口</th>
                 <th>延迟</th>
+                <th>状态</th>
                 <th style="text-align:right">操作</th>
               </tr>
             </thead>
@@ -311,6 +320,7 @@
       rows: [],
       latencies: new Map(),
       selected: new Set(),
+      tunnels: [],
       status: null,
       loading: false,
       sortField: "latency",
@@ -425,6 +435,12 @@
       return String(row.node?.config?.proto || "").toLowerCase() === "udp";
     }
 
+    function tunnelFor(nodeId) {
+      return state.tunnels.find((tunnel) =>
+        tunnel.node_id === nodeId && (tunnel.state === "running" || tunnel.state === "starting")
+      );
+    }
+
     function latencyRank(row) {
       const latency = state.latencies.get(row.node.meta.id);
       if (latency == null) return 2;
@@ -483,6 +499,14 @@
         const latencyText = latency == null ? "未测" : latency < 0 ? "失败" : `${Math.round(latency)} ms`;
         const latencyClass = latency == null ? "latency" : latency < 0 ? "latency bad" : "latency good";
         const testButton = `<button class="btn small" data-latency="${escapeHtml(node.id)}">测延迟</button>`;
+        const tunnel = tunnelFor(node.id);
+        const connected = Boolean(tunnel);
+        const stateLabel = tunnel?.state === "starting" ? "连接中" : connected ? "已连接" : "未连接";
+        const stateClass = tunnel?.state === "starting" ? "starting" : connected ? "running" : "";
+        const connectButton = connected
+          ? `<button class="btn small" data-disconnect="${escapeHtml(tunnel.id)}">断开</button>`
+          : `<button class="btn small primary" data-connect="${escapeHtml(node.id)}">连接</button>`;
+        const copyButton = `<button class="btn small" data-copy="${escapeHtml(node.id)}" ${connected ? "" : "disabled title=\"先连接节点\""}>复制单节点</button>`;
         return `<tr data-id="${escapeHtml(node.id)}">
           <td><input type="checkbox" class="row-check" data-id="${escapeHtml(node.id)}" ${selected ? "checked" : ""} aria-label="选择 ${escapeHtml(node.ip)}"></td>
           <td><div class="node-cell"><div class="glyph">${escapeHtml(node.country_short)}</div><div><div class="node-title"><strong>${escapeHtml(node.country_long)}</strong><span class="proto ${udp ? "udp" : ""}">${escapeHtml(proto.toUpperCase())}</span></div><code>${escapeHtml(node.ip)}</code></div></div></td>
@@ -491,8 +515,10 @@
           <td><span class="${fraudClass}">${escapeHtml(fraud ?? "—")}</span></td>
           <td><span class="port">${escapeHtml(row.port)}</span></td>
           <td><span class="${latencyClass}">${latencyText}</span></td>
+          <td><span class="conn-state ${stateClass}">${stateLabel}</span></td>
           <td><div class="row-actions">
-            <button class="btn small" data-copy="${escapeHtml(node.id)}">复制单节点</button>
+            ${copyButton}
+            ${connectButton}
             ${testButton}
           </div></td>
         </tr>`;
@@ -500,7 +526,12 @@
       $("#emptyState").hidden = rows.length > 0;
       $("#residentialCount").textContent = state.rows.length;
       $("#residentialNote").textContent = state.rows.length ? "已分配本地端口" : "等待扫描结果";
-      $("#copySelected").disabled = state.selected.size === 0;
+      const selectedActive = state.rows.filter((row) =>
+        state.selected.has(row.node.meta.id) && tunnelFor(row.node.meta.id)
+      ).length;
+      $("#connectSelected").disabled = state.selected.size === 0;
+      $("#disconnectSelected").disabled = selectedActive === 0;
+      $("#copySelected").disabled = selectedActive === 0;
       $("#selectAll").checked = state.rows.length > 0 && state.selected.size === state.rows.length;
     }
 
@@ -539,12 +570,14 @@
     async function loadActive() {
       try {
         const response = await api("/v1/tunnels");
-        const tunnels = await response.json();
-        const active = tunnels.filter((tunnel) => tunnel.state === "running").length;
+        state.tunnels = await response.json();
+        const active = state.tunnels.filter((tunnel) => tunnel.state === "running").length;
         $("#activeCount").textContent = active;
       } catch {
+        state.tunnels = [];
         $("#activeCount").textContent = "—";
       }
+      renderRows();
     }
 
     async function testLatency(nodeId) {
@@ -623,8 +656,62 @@
       }
     });
     $("#copySelected").addEventListener("click", () => {
-      const rows = state.rows.filter((row) => state.selected.has(row.node.meta.id));
-      if (rows.length) copy(rows.map(shareUri).join("\n"), `已复制 ${rows.length} 个节点`);
+      const rows = state.rows.filter((row) =>
+        state.selected.has(row.node.meta.id) && tunnelFor(row.node.meta.id)
+      );
+      if (rows.length) copy(rows.map(shareUri).join("\n"), `已复制 ${rows.length} 个已连接节点`);
+      else toast("请先连接选中的节点");
+    });
+    async function connectNodes(rows) {
+      if (!rows.length) return;
+      let connected = 0;
+      let failed = 0;
+      $("#connectSelected").disabled = true;
+      try {
+        await withConcurrency(rows, 3, async (row) => {
+          try {
+            await api("/v1/tunnels", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ node_id: row.node.meta.id, ttl_sec: 86400 }),
+            });
+            connected += 1;
+          } catch {
+            failed += 1;
+          }
+        });
+        await loadActive();
+        await loadRows();
+        toast(`已连接 ${connected} 个节点${failed ? `，${failed} 个失败` : ""}`);
+      } finally {
+        renderRows();
+      }
+    }
+
+    async function disconnectNodes(tunnels) {
+      if (!tunnels.length) return;
+      let stopped = 0;
+      await withConcurrency(tunnels, 3, async (tunnel) => {
+        try {
+          await api(`/v1/tunnels/${encodeURIComponent(tunnel.id)}`, { method: "DELETE" });
+          stopped += 1;
+        } catch {
+          // The tunnel may have already stopped.
+        }
+      });
+      await Promise.all([loadActive(), loadRows()]);
+      toast(`已断开 ${stopped} 个节点`);
+    }
+
+    $("#connectSelected").addEventListener("click", () => {
+      const rows = state.rows.filter((row) => state.selected.has(row.node.meta.id) && !tunnelFor(row.node.meta.id));
+      if (!rows.length) toast("选中的节点都已连接");
+      else connectNodes(rows);
+    });
+    $("#disconnectSelected").addEventListener("click", () => {
+      const tunnels = state.tunnels.filter((tunnel) => state.selected.has(tunnel.node_id) && (tunnel.state === "running" || tunnel.state === "starting"));
+      if (!tunnels.length) toast("选中的节点都未连接");
+      else disconnectNodes(tunnels);
     });
     $("#testAll").addEventListener("click", testAll);
     $("#refreshBtn").addEventListener("click", async () => {
@@ -663,10 +750,31 @@
       renderRows();
     });
     document.addEventListener("click", async (event) => {
+      const connectButton = event.target.closest("[data-connect]");
+      if (connectButton) {
+        const row = state.rows.find((item) => item.node.meta.id === connectButton.dataset.connect);
+        if (row) {
+          connectButton.disabled = true;
+          connectButton.textContent = "连接中…";
+          await connectNodes([row]);
+        }
+        return;
+      }
+      const disconnectButton = event.target.closest("[data-disconnect]");
+      if (disconnectButton) {
+        const tunnel = state.tunnels.find((item) => item.id === disconnectButton.dataset.disconnect);
+        if (tunnel) {
+          disconnectButton.disabled = true;
+          disconnectButton.textContent = "断开中…";
+          await disconnectNodes([tunnel]);
+        }
+        return;
+      }
       const copyButton = event.target.closest("[data-copy]");
       if (copyButton) {
         const row = state.rows.find((item) => item.node.meta.id === copyButton.dataset.copy);
-        if (row) copy(shareUri(row), "单节点导入链接已复制");
+        if (row && tunnelFor(row.node.meta.id)) copy(shareUri(row), "单节点导入链接已复制");
+        else toast("请先连接该节点");
         return;
       }
       const latencyButton = event.target.closest("[data-latency]");

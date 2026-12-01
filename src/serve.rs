@@ -1362,27 +1362,9 @@ async fn socks5_connect(
 }
 
 async fn gateway_endpoint(state: &AppState, node_id: &str) -> Option<SocketAddr> {
-    if let Some(endpoint) = wait_for_node_endpoint(state, node_id, 2).await {
-        return Some(endpoint);
-    }
-    let _create_guard = state.create_lock.lock().await;
-    if let Some(endpoint) = wait_for_node_endpoint(state, node_id, 2).await {
-        return Some(endpoint);
-    }
-    let request = CreateTunnelRequest {
-        node_id: Some(node_id.to_owned()),
-        country: None,
-        proto: None,
-        slot: None,
-        ttl_sec: Some(3600),
-    };
-    match create_tunnel_locked(state, request, true).await {
-        Ok(dto) => dto.socks5.and_then(|value| value.parse().ok()),
-        Err(error) => {
-            tracing::debug!(%error, node_id, "on-demand tunnel start failed");
-            wait_for_node_endpoint(state, node_id, 90).await
-        }
-    }
+    // Tunnels are created explicitly from the dashboard (POST /v1/tunnels).
+    // A gateway client can only use a node after that explicit connection.
+    wait_for_node_endpoint(state, node_id, 4).await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1636,11 +1618,27 @@ async fn residential_share_rows(
     .map_err(ApiError::internal)
 }
 
+async fn active_share_rows(state: &AppState) -> Result<Vec<(NodeRow, NodeCheck, u16)>, ApiError> {
+    let active: HashSet<String> = state
+        .manager
+        .list()
+        .into_iter()
+        .filter(|tunnel| tunnel.state == "running")
+        .map(|tunnel| tunnel.node_id)
+        .collect();
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = residential_share_rows(state).await?;
+    rows.retain(|(node, _, _)| active.contains(&node.meta.id));
+    Ok(rows)
+}
+
 async fn subscription(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let rows = residential_share_rows(&state).await?;
+    let rows = active_share_rows(&state).await?;
     let host = advertised_host(&headers);
     let body = rows
         .iter()
@@ -1663,7 +1661,7 @@ async fn clash_subscription(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let rows = residential_share_rows(&state).await?;
+    let rows = active_share_rows(&state).await?;
     let host = advertised_host(&headers);
     let mut body = if rows.is_empty() {
         String::from("proxies: []\n")
@@ -1716,7 +1714,7 @@ async fn vless_subscription(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let rows = residential_share_rows(&state).await?;
+    let rows = active_share_rows(&state).await?;
     let host = advertised_host(&headers);
     let body = rows
         .iter()
@@ -1742,7 +1740,7 @@ async fn clash_vless_subscription(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let rows = residential_share_rows(&state).await?;
+    let rows = active_share_rows(&state).await?;
     let host = advertised_host(&headers);
     let mut body = if rows.is_empty() {
         String::from("proxies: []\n")
@@ -1790,7 +1788,7 @@ async fn node_subscription(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    let rows = residential_share_rows(&state).await?;
+    let rows = active_share_rows(&state).await?;
     let host = advertised_host(&headers);
     let (node, _, port) = rows
         .into_iter()
