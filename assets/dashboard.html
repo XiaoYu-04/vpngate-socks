@@ -119,6 +119,8 @@
     .progress > i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: inherit; transition: width .35s ease; }
     .scan-line { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; margin-top: 8px; }
     .table-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+    .connected-card { margin-bottom: 12px; }
+    .connected-table { min-width: 760px; }
     .table-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px; border-bottom: 1px solid var(--line); }
     .table-head h2 { margin: 0; font-size: 16px; letter-spacing: -.02em; }
     .table-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
@@ -252,6 +254,38 @@
         </div>
         <div class="progress"><i id="progressBar"></i></div>
         <div class="scan-line"><span id="scanDetail">尚未扫描</span><span id="scanProgress"></span></div>
+      </section>
+
+      <section class="table-card connected-card">
+        <div class="table-head">
+          <div>
+            <h2>已连接节点</h2>
+            <p>这里列出的隧道才可用于订阅或代理；断开后立即从订阅移除。</p>
+          </div>
+          <div class="table-tools">
+            <button class="btn small" id="disconnectAll" disabled>全部断开</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="connected-table">
+            <thead>
+              <tr>
+                <th>节点</th>
+                <th>状态</th>
+                <th>SOCKS</th>
+                <th>VLESS</th>
+                <th>连接时间</th>
+                <th>到期时间</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="connectedRows"></tbody>
+          </table>
+          <div class="empty" id="connectedEmpty">
+            <strong>暂无已连接节点</strong>
+            <p>在下方住宅节点表中勾选节点，然后点击“连接选中”。</p>
+          </div>
+        </div>
       </section>
 
       <section class="table-card">
@@ -437,7 +471,9 @@
 
     function tunnelFor(nodeId) {
       return state.tunnels.find((tunnel) =>
-        tunnel.node_id === nodeId && (tunnel.state === "running" || tunnel.state === "starting")
+        tunnel.node_id === nodeId
+          && tunnel.origin === "manual"
+          && (tunnel.state === "running" || tunnel.state === "starting")
       );
     }
 
@@ -483,6 +519,37 @@
       button.textContent = ascending ? "↑" : "↓";
       button.title = ascending ? "升序（点击切换降序）" : "降序（点击切换升序）";
       button.setAttribute("aria-label", button.title);
+    }
+
+    function formatUnix(timestamp) {
+      if (!timestamp) return "—";
+      return new Date(timestamp * 1000).toLocaleString("zh-CN", {
+        month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+      });
+    }
+
+    function renderConnected() {
+      const tunnels = state.tunnels.filter((tunnel) =>
+        tunnel.origin === "manual" && (tunnel.state === "running" || tunnel.state === "starting")
+      );
+      $("#connectedRows").innerHTML = tunnels.map((tunnel) => {
+        const row = state.rows.find((item) => item.node.meta.id === tunnel.node_id);
+        const node = row?.node.meta;
+        const socksPort = row?.port;
+        const vlessPort = socksPort ? 32000 + socksPort - 31000 : null;
+        const stateText = tunnel.state === "starting" ? "连接中" : "已连接";
+        return `<tr data-node-id="${escapeHtml(tunnel.node_id)}">
+          <td><div class="node-cell"><div class="glyph">${escapeHtml(node?.country_short || tunnel.country || "?")}</div><div><strong>${escapeHtml(node?.country_long || tunnel.country || "未知节点")}</strong><code>${escapeHtml(node?.ip || tunnel.node_ip)}</code></div></div></td>
+          <td><span class="conn-state ${tunnel.state === "starting" ? "starting" : "running"}">${stateText}</span></td>
+          <td><span class="port">${escapeHtml(socksPort || "—")}</span></td>
+          <td><span class="port">${escapeHtml(vlessPort || "—")}</span></td>
+          <td class="mono">${formatUnix(tunnel.created_at)}</td>
+          <td class="mono">${formatUnix(tunnel.expires_at)}</td>
+          <td><div class="row-actions"><button class="btn small" data-disconnect="${escapeHtml(tunnel.id)}">断开</button></div></td>
+        </tr>`;
+      }).join("");
+      $("#connectedEmpty").hidden = tunnels.length > 0;
+      $("#disconnectAll").disabled = tunnels.length === 0;
     }
 
     function renderRows() {
@@ -533,6 +600,7 @@
       $("#disconnectSelected").disabled = selectedActive === 0;
       $("#copySelected").disabled = selectedActive === 0;
       $("#selectAll").checked = state.rows.length > 0 && state.selected.size === state.rows.length;
+      renderConnected();
     }
 
     async function loadRows() {
@@ -571,7 +639,7 @@
       try {
         const response = await api("/v1/tunnels");
         state.tunnels = await response.json();
-        const active = state.tunnels.filter((tunnel) => tunnel.state === "running").length;
+        const active = state.tunnels.filter((tunnel) => tunnel.state === "running" && tunnel.origin === "manual").length;
         $("#activeCount").textContent = active;
       } catch {
         state.tunnels = [];
@@ -709,8 +777,15 @@
       else connectNodes(rows);
     });
     $("#disconnectSelected").addEventListener("click", () => {
-      const tunnels = state.tunnels.filter((tunnel) => state.selected.has(tunnel.node_id) && (tunnel.state === "running" || tunnel.state === "starting"));
+      const tunnels = state.tunnels.filter((tunnel) => tunnel.origin === "manual" && state.selected.has(tunnel.node_id) && (tunnel.state === "running" || tunnel.state === "starting"));
       if (!tunnels.length) toast("选中的节点都未连接");
+      else disconnectNodes(tunnels);
+    });
+    $("#disconnectAll").addEventListener("click", () => {
+      const tunnels = state.tunnels.filter((tunnel) =>
+        tunnel.origin === "manual" && (tunnel.state === "running" || tunnel.state === "starting")
+      );
+      if (!tunnels.length) toast("当前没有已连接节点");
       else disconnectNodes(tunnels);
     });
     $("#testAll").addEventListener("click", testAll);

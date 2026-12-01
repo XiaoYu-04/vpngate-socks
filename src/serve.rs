@@ -966,7 +966,7 @@ async fn scan_node(state: &AppState, node_id: &str) -> NodeCheck {
                 slot: None,
                 ttl_sec: Some(300),
             };
-            let created = create_tunnel_locked(state, request, false).await;
+            let created = create_tunnel_locked(state, request, false, TunnelOrigin::Scan).await;
             match created {
                 Ok(dto) => {
                     temporary_id = Some(dto.id);
@@ -1363,8 +1363,23 @@ async fn socks5_connect(
 
 async fn gateway_endpoint(state: &AppState, node_id: &str) -> Option<SocketAddr> {
     // Tunnels are created explicitly from the dashboard (POST /v1/tunnels).
-    // A gateway client can only use a node after that explicit connection.
-    wait_for_node_endpoint(state, node_id, 4).await
+    // A gateway client can only use a manually connected node.
+    for attempt in 0..4 {
+        let dto = state.manager.dto_by_node(node_id)?;
+        if dto.origin != "manual" {
+            return None;
+        }
+        if dto.state == "running" {
+            return dto.socks5.and_then(|value| value.parse().ok());
+        }
+        if dto.state != "starting" {
+            return None;
+        }
+        if attempt < 3 {
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1382,7 +1397,7 @@ async fn create_tunnel(
     Json(request): Json<CreateTunnelRequest>,
 ) -> Result<(StatusCode, Json<TunnelDto>), ApiError> {
     let _create_guard = state.create_lock.lock().await;
-    let dto = create_tunnel_locked(&state, request, true).await?;
+    let dto = create_tunnel_locked(&state, request, true, TunnelOrigin::Manual).await?;
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
@@ -1390,6 +1405,7 @@ async fn create_tunnel_locked(
     state: &AppState,
     request: CreateTunnelRequest,
     evict: bool,
+    origin: TunnelOrigin,
 ) -> Result<TunnelDto, ApiError> {
     if request.node_id.is_none() && request.country.is_none() {
         return Err(ApiError::bad_request("node_id or country is required"));
@@ -1437,6 +1453,7 @@ async fn create_tunnel_locked(
         activity.clone(),
         stop_tx,
         finished_rx,
+        origin,
     )?;
 
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -1498,7 +1515,7 @@ async fn prewarm_tunnels(state: AppState, countries: Vec<String>) {
                 slot: None,
                 ttl_sec: None,
             };
-            match create_tunnel_locked(&state, request, false).await {
+            match create_tunnel_locked(&state, request, false, TunnelOrigin::Prewarm).await {
                 Ok(dto) => {
                     tracing::info!(
                         tunnel = %dto.id,
@@ -1623,7 +1640,7 @@ async fn active_share_rows(state: &AppState) -> Result<Vec<(NodeRow, NodeCheck, 
         .manager
         .list()
         .into_iter()
-        .filter(|tunnel| tunnel.state == "running")
+        .filter(|tunnel| tunnel.state == "running" && tunnel.origin == "manual")
         .map(|tunnel| tunnel.node_id)
         .collect();
     if active.is_empty() {
@@ -2007,6 +2024,7 @@ struct TunnelRecord {
     node_id: String,
     node_ip: String,
     country: String,
+    origin: TunnelOrigin,
     state: TunnelState,
     endpoint: Option<SocketAddr>,
     direct: SocketAddr,
@@ -2022,6 +2040,23 @@ struct TunnelRecord {
     logs: Arc<LogRing>,
     shutdown: Option<watch::Sender<bool>>,
     finished: Option<oneshot::Receiver<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunnelOrigin {
+    Manual,
+    Scan,
+    Prewarm,
+}
+
+impl TunnelOrigin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Scan => "scan",
+            Self::Prewarm => "prewarm",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2050,6 +2085,7 @@ struct TunnelDto {
     node_id: String,
     node_ip: String,
     country: String,
+    origin: &'static str,
     socks5: Option<String>,
     direct: Option<String>,
     dns: Option<String>,
@@ -2074,6 +2110,7 @@ impl From<&TunnelRecord> for TunnelDto {
             node_id: record.node_id.clone(),
             node_ip: record.node_ip.clone(),
             country: record.country.clone(),
+            origin: record.origin.as_str(),
             socks5: record.endpoint.map(|endpoint| endpoint.to_string()),
             direct: Some(record.direct.to_string()),
             dns: record.dns.map(|dns| dns.to_string()),
@@ -2204,6 +2241,7 @@ impl Manager {
         activity: Arc<AtomicI64>,
         shutdown: watch::Sender<bool>,
         finished: oneshot::Receiver<()>,
+        origin: TunnelOrigin,
     ) -> Result<Reserved, ApiError> {
         let mut state = self.lock();
         if state.tunnels.len() >= self.max_tunnels {
@@ -2242,6 +2280,7 @@ impl Manager {
                 node_id: node.meta.id.clone(),
                 node_ip: node_ip.to_string(),
                 country: node.meta.country_short.clone(),
+                origin,
                 state: TunnelState::Starting,
                 endpoint: None,
                 direct,
