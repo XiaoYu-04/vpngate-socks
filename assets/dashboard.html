@@ -107,7 +107,7 @@
     .subscription p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
     .sub-row { display: flex; align-items: center; gap: 8px; }
     .sub-row + .sub-row { margin-top: 8px; }
-    .sub-label { flex: none; width: 52px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .04em; }
+    .sub-label { flex: none; width: 78px; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .04em; }
     .sub-row input {
       flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
       background: var(--panel-soft); color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
@@ -231,6 +231,18 @@
           <input id="clashUrl" readonly spellcheck="false" aria-label="Clash 聚合订阅 URL">
           <button class="btn small" id="copyClashUrl">复制 URL</button>
           <button class="btn small" id="copyClashContent">复制内容</button>
+        </div>
+        <div class="sub-row">
+          <span class="sub-label">VLESS</span>
+          <input id="vlessSubUrl" readonly spellcheck="false" aria-label="VLESS 聚合订阅 URL">
+          <button class="btn small" id="copyVlessSubUrl">复制 URL</button>
+          <button class="btn small" id="copyVlessSubContent">复制内容</button>
+        </div>
+        <div class="sub-row">
+          <span class="sub-label">VLESS Clash</span>
+          <input id="clashVlessUrl" readonly spellcheck="false" aria-label="Clash VLESS 聚合订阅 URL">
+          <button class="btn small" id="copyClashVlessUrl">复制 URL</button>
+          <button class="btn small" id="copyClashVlessContent">复制内容</button>
         </div>
         <div class="progress"><i id="progressBar"></i></div>
         <div class="scan-line"><span id="scanDetail">尚未扫描</span><span id="scanProgress"></span></div>
@@ -592,6 +604,24 @@
         toast(`Clash 订阅读取失败：${error.message}`);
       }
     });
+    $("#copyVlessSubUrl").addEventListener("click", () => copy($("#vlessSubUrl").value, "VLESS 订阅 URL 已复制"));
+    $("#copyVlessSubContent").addEventListener("click", async () => {
+      try {
+        const response = await api("/v1/subscription/vless");
+        await copy(await response.text(), "VLESS 订阅内容已复制（Base64）");
+      } catch (error) {
+        toast(`VLESS 订阅读取失败：${error.message}`);
+      }
+    });
+    $("#copyClashVlessUrl").addEventListener("click", () => copy($("#clashVlessUrl").value, "Clash VLESS 订阅 URL 已复制"));
+    $("#copyClashVlessContent").addEventListener("click", async () => {
+      try {
+        const response = await api("/v1/subscription/clash-vless");
+        await copy(await response.text(), "Clash VLESS 订阅内容已复制（YAML）");
+      } catch (error) {
+        toast(`Clash VLESS 订阅读取失败：${error.message}`);
+      }
+    });
     $("#copySelected").addEventListener("click", () => {
       const rows = state.rows.filter((row) => state.selected.has(row.node.meta.id));
       if (rows.length) copy(rows.map(shareUri).join("\n"), `已复制 ${rows.length} 个节点`);
@@ -682,6 +712,8 @@
     updateSortDirection();
     $("#subUrl").value = `${location.origin}/v1/subscription`;
     $("#clashUrl").value = `${location.origin}/v1/subscription/clash`;
+    $("#vlessSubUrl").value = `${location.origin}/v1/subscription/vless`;
+    $("#clashVlessUrl").value = `${location.origin}/v1/subscription/clash-vless`;
     loadStatus();
     loadRows();
     loadActive();

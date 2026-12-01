@@ -72,7 +72,7 @@ M1 未做（移入 M2）：
 - [x] 真实 API 验收：创建、SOCKS5、DELETE、TTL、健康换节点、LRU 淘汰、SIGKILL 后重启对账、SIGTERM 清理、metrics/logs
 - [x] systemd 验收：专用用户 + caps 创建隧道、`systemctl restart`、SIGKILL 主进程自动重启且无残留
 - [x] 8 个隧道并发：8 个 SOCKS5 出口成功，42 次健康探测 0 失败，DELETE 全部清理
-- [x] 61 个测试；`cargo fmt --check`、严格 clippy
+- [x] 62 个测试；`cargo fmt --check`、严格 clippy
 - [x] EWMA 成功率评分（进程内，探测成功/失败更新）与 `exit_ip_mismatch` 告警
 - [x] 可选控制面 bearer token 认证（`--api-token-file`）
 - [x] 每隧道流量计数：agent 读 ns 内 tun0，控制面累计，API/metrics/面板暴露
@@ -112,10 +112,10 @@ M2 当前验收：
 - [x] 住宅节点按 IP 去重；`/v1/residential` 返回出口 IP、ASN、组织、欺诈分和本地端口
 - [x] `gateway_ports` 持久化 31000..31253 稳定端口；绑定整个端口段，无映射端口关闭
 - [x] 首次连接按需建隧道（取消 8 个限制，最多 254 个 slot，LRU 驱逐），TCP 双向转发到隧道 SOCKS5；TTL 3600
-- [x] v2rayN Base64 聚合订阅（`/v1/subscription`）、Clash YAML 订阅（`/v1/subscription/clash`）和单节点分享链接（`/v1/nodes/{id}/subscription`）
+- [x] v2rayN/Clash SOCKS 订阅、VLESS TCP 订阅（32000..32253）和单节点分享链接
 - [x] 新中文住宅面板：扫描进度、住宅表、延迟测试/排序、勾选/单节点复制、订阅 URL/内容、Token
 - [x] 实测：住宅列表 34 条、端口 31022 首次连接约 9 秒、订阅可解码、API token 401/200
-- [x] 61 个测试；fmt/clippy
+- [x] 62 个测试；fmt/clippy
 
 ## v1 非目标
 

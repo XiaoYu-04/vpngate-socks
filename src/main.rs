@@ -99,6 +99,7 @@ async fn main() -> Result<()> {
             instance,
             slot_base,
             api_token_file,
+            vless_uuid,
         } => {
             let listen: SocketAddr = listen.parse().context("parse --listen")?;
             serve::run(
@@ -113,6 +114,7 @@ async fn main() -> Result<()> {
                 instance,
                 slot_base,
                 api_token_file,
+                vless_uuid,
             )
             .await?;
         }

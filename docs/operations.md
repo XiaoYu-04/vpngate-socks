@@ -401,7 +401,7 @@ http://<服务器IP>:8080/dashboard
 - 启动后立即在后台抓取全量节点，并以最多 6 个并发（不超过 `max_tunnels`）经真实隧道访问 `https://my.ippure.com/v1/info`；只把 `isResidential=true` 的节点写入 `node_checks`。之后每 24 小时自动扫描；面板“立即扫描”调用 `POST /v1/scan`，扫描期间保留上一轮住宅列表。
 - `/v1/residential` 返回住宅节点、出口 IP、ASN/组织、欺诈分、检测时间和本地端口；同一 IP 只保留一行。节点表支持扫描并发选择框（1..max-tunnels；下一轮扫描生效，当前进程内有效，重启回 CLI/env 默认）、独立“测延迟”（TCP 握手或 UDP OpenVPN 控制报文 RTT；只测速，不自动改排序）、排序字段下拉框（延迟/国家/欺诈分）和升降序箭头，默认按延迟升序、勾选和“复制选中”、单行“复制单节点”。UDP 节点会标记为 UDP，“测延迟”发送 OpenVPN 控制硬重置报文并测量响应 RTT；这不是 ICMP，也不影响它作为 OpenVPN UDP 节点经网关代理。
 - 每个住宅节点固定分配 `127.0.0.1:31000..31253` 的端口；端口映射存 SQLite `gateway_ports`，重启保持稳定。`serve` 启动时绑定整个端口段，但没有映射的端口直接关闭。
-- 面板提供 v2rayN 订阅 URL 与 Clash 订阅 URL；两者都使用请求 Host 生成节点地址（浏览器通过服务器 IP/域名访问时即该地址）。v2rayN 得到 Base64 SOCKS 链接，Clash 得到 YAML proxies/select/MATCH。订阅本身不建隧道；首次连接某端口时控制面才创建该节点隧道（最多 254 个，容量满 LRU 驱逐），再把它当普通 SOCKS5 转发。首次连接可能需要数秒到数十秒。`/v1/nodes/{id}/subscription` 是单节点链接。
+- 面板提供 v2rayN/Clash 的 SOCKS 订阅与 VLESS 订阅；两者都使用请求 Host 生成节点地址（浏览器通过服务器 IP/域名访问时即该地址）。v2rayN 得到 Base64 SOCKS/VLESS 链接，Clash 得到 YAML proxies/select/MATCH。VLESS 端口为 32000..32253，需要单独放行；VLESS 使用 UUID + 明文 TCP（security=none），没有 TLS，仅适合受防火墙保护的链路。订阅本身不建隧道；首次连接某端口时控制面才创建该节点隧道（最多 254 个，容量满 LRU 驱逐），再把它当普通 SOCKS5 转发。首次连接可能需要数秒到数十秒。`/v1/nodes/{id}/subscription` 是单节点链接。
 - 页面每 4 秒刷新 `/v1/scan/status`，每 15 秒刷新住宅列表，每 10 秒统计 `/v1/tunnels` 的 running 数量；不再有节点 CRUD、隧道创建/删除或告警面板。
 - 启用 API token 时 `/v1/residential`、`/v1/scan`、`/v1/subscription` 同样需要 token。面板收到 401 会弹窗索取并存入 `sessionStorage`；v2rayN 不能携带 Authorization，推荐在无 token 的 loopback 部署使用订阅 URL，或在面板“复制订阅内容”后手动导入。
 - 已实测：部署后 `/v1/residential` 返回 34 个去重住宅节点；通过端口 31022 首次 SOCKS5 连接约 9 秒建链，`my.ippure.com` 返回 `isResidential=true`；订阅 Base64 解码出全部链接；API token 下未认证 401、认证 200。
@@ -453,7 +453,7 @@ M3 已验收：
 
 ## 安全清单
 
-- 当前 systemd 示例中 HTTP API、relay（TCP+UDP）和住宅网关端口 bind `0.0.0.0`，agent 只 bind veth 地址；M0 没有监听。住宅网关 SOCKS 端口没有认证，必须用防火墙/安全组限制来源；只允许本机时改回 `--listen 127.0.0.1:8080`。
+- 当前 systemd 示例中 HTTP API、relay（TCP+UDP）和住宅网关 SOCKS/VLESS 端口 bind `0.0.0.0`，agent 只 bind veth 地址；M0 没有监听。住宅网关 SOCKS 端口没有认证，VLESS 仅靠 UUID 且没有 TLS；必须用防火墙/安全组限制来源；只允许本机时改回 `--listen 127.0.0.1:8080`。
 - SOCKS5 可启用 RFC1929；PAC 端点仍依赖无认证 SOCKS5，启用 SOCKS5 认证时禁用。HTTP API 可启用 bearer token，但 `/healthz`、`/metrics`、`/dashboard` 和 `/v1/pac` 始终公开；未启用 token 时不要暴露到 LAN/公网。token 不是 TLS，公网暴露仍需反向代理或防火墙。
 - 公共节点不可信：明文 HTTP/DNS/SNI 会暴露，恶意节点可注入/钓鱼；HTTPS 内容仍端到端加密。
 - 节点配置白名单；禁止 `plugin`/`up`/`down`/脚本；`--script-security 1`。

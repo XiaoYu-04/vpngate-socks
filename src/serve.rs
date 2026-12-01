@@ -1,6 +1,8 @@
 //! Local HTTP control plane for M2.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -51,6 +53,7 @@ const INITIAL_NODE_SCORE: f64 = 0.5;
 const BLACKLIST_TTL_SECS: i64 = 600;
 const GATEWAY_PORT_START: u16 = 31_000;
 const GATEWAY_PORT_COUNT: u16 = 254;
+const VLESS_PORT_START: u16 = 32_000;
 const SCAN_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RESIDENTIAL_PROBE_URL: &str = "https://my.ippure.com/v1/info";
 const DASHBOARD: &str = include_str!("../assets/dashboard.html");
@@ -70,6 +73,7 @@ pub async fn run(
     instance_name: String,
     slot_base: u8,
     api_token_file: Option<PathBuf>,
+    vless_uuid: Option<String>,
 ) -> Result<()> {
     if !(1..=254).contains(&max_tunnels) {
         bail!("max_tunnels must be between 1 and 254");
@@ -97,6 +101,11 @@ pub async fn run(
         .context("load PAC rules")?
         .map(Arc::new);
     let api_token = api_token_file.as_deref().map(load_api_token).transpose()?;
+    let vless = Arc::new(match vless_uuid.as_deref() {
+        Some(value) => VlessConfig::parse(value)?,
+        None => VlessConfig::generate(),
+    });
+    tracing::info!("VLESS TCP gateway enabled");
 
     match netns::reconcile_stale(&instance) {
         Ok(0) => {}
@@ -125,6 +134,7 @@ pub async fn run(
         scan_lock: Arc::new(AsyncMutex::new(())),
         scan_concurrency: Arc::new(AtomicUsize::new(scan_concurrency)),
         gateway_ports: Arc::new(Mutex::new(HashMap::new())),
+        vless,
     };
     {
         let mut status = state.scan.lock();
@@ -135,6 +145,7 @@ pub async fn run(
         tracing::warn!(%error, "gateway port assignment failed");
     }
     start_gateway(state.clone(), listen.ip()).await;
+    start_vless_gateway(state.clone(), listen.ip()).await;
     let app = router(state.clone()).layer(middleware::from_fn_with_state(
         state.clone(),
         require_api_token,
@@ -284,6 +295,11 @@ fn router(state: AppState) -> Router {
         .route("/v1/vpngate/latency", get(vpngate_latency))
         .route("/v1/subscription", get(subscription))
         .route("/v1/subscription/clash", get(clash_subscription))
+        .route("/v1/subscription/vless", get(vless_subscription))
+        .route(
+            "/v1/subscription/clash-vless",
+            get(clash_vless_subscription),
+        )
         .route("/v1/tunnels", get(list_tunnels).post(create_tunnel))
         .route("/v1/tunnels/{id}", delete(delete_tunnel))
         .route("/v1/tunnels/{id}/logs", get(tunnel_logs))
@@ -303,6 +319,89 @@ struct AppState {
     scan_lock: Arc<AsyncMutex<()>>,
     scan_concurrency: Arc<AtomicUsize>,
     gateway_ports: Arc<Mutex<HashMap<u16, String>>>,
+    vless: Arc<VlessConfig>,
+}
+
+struct VlessConfig {
+    bytes: [u8; 16],
+    text: Arc<str>,
+}
+
+impl VlessConfig {
+    fn parse(value: &str) -> Result<Self> {
+        let hex: String = value
+            .chars()
+            .filter(|character| *character != '-')
+            .collect();
+        if hex.len() != 32 || !hex.chars().all(|character| character.is_ascii_hexdigit()) {
+            bail!("vless_uuid must be a 32-hex-digit UUID");
+        }
+        let mut bytes = [0u8; 16];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)?;
+        }
+        Ok(Self {
+            bytes,
+            text: Arc::from(format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+                bytes[8],
+                bytes[9],
+                bytes[10],
+                bytes[11],
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15]
+            )),
+        })
+    }
+
+    fn generate() -> Self {
+        let mut bytes = [0u8; 16];
+        if File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .is_err()
+        {
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0);
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                *byte = ((seed >> ((index % 16) * 8)) & 0xff) as u8;
+            }
+        }
+        let text = format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0],
+            bytes[1],
+            bytes[2],
+            bytes[3],
+            bytes[4],
+            bytes[5],
+            bytes[6],
+            bytes[7],
+            bytes[8],
+            bytes[9],
+            bytes[10],
+            bytes[11],
+            bytes[12],
+            bytes[13],
+            bytes[14],
+            bytes[15]
+        );
+        Self {
+            bytes,
+            text: Arc::from(text),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1065,6 +1164,203 @@ async fn start_gateway(state: AppState, bind: IpAddr) {
     }
 }
 
+async fn start_vless_gateway(state: AppState, bind: IpAddr) {
+    for offset in 0..GATEWAY_PORT_COUNT {
+        let socks_port = GATEWAY_PORT_START + offset;
+        let port = VLESS_PORT_START + offset;
+        let listener = match TcpListener::bind(SocketAddr::new(bind, port)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::warn!(port, %error, "VLESS port bind failed");
+                continue;
+            }
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let node_id = state
+                        .gateway_ports
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .get(&socks_port)
+                        .cloned();
+                    let Some(node_id) = node_id else {
+                        return;
+                    };
+                    if let Err(error) = vless_connection(&state, &node_id, client).await {
+                        tracing::debug!(%error, node_id, "VLESS connection failed");
+                    }
+                });
+            }
+        });
+    }
+}
+
+enum VlessTarget {
+    Ipv4([u8; 4]),
+    Domain(Vec<u8>),
+    Ipv6([u8; 16]),
+}
+
+impl VlessTarget {
+    fn socks_request(&self, port: u16) -> Vec<u8> {
+        let mut request = vec![5, 1, 0];
+        match self {
+            Self::Ipv4(address) => {
+                request.push(1);
+                request.extend_from_slice(address);
+            }
+            Self::Domain(address) => {
+                request.push(3);
+                request.push(address.len() as u8);
+                request.extend_from_slice(address);
+            }
+            Self::Ipv6(address) => {
+                request.push(4);
+                request.extend_from_slice(address);
+            }
+        }
+        request.extend_from_slice(&port.to_be_bytes());
+        request
+    }
+}
+
+async fn vless_connection(state: &AppState, node_id: &str, mut client: TcpStream) -> Result<()> {
+    let (target, target_port) = timeout(
+        Duration::from_secs(10),
+        read_vless_target(&mut client, &state.vless.bytes),
+    )
+    .await
+    .context("VLESS header timeout")??;
+    let endpoint = gateway_endpoint(state, node_id)
+        .await
+        .context("start tunnel for VLESS client")?;
+    let upstream = TcpStream::connect(endpoint)
+        .await
+        .context("connect to tunnel SOCKS5 relay")?;
+    let mut upstream =
+        socks5_connect(upstream, &target, target_port, state.credentials.as_deref()).await?;
+    client
+        .write_all(&[0, 0])
+        .await
+        .context("write VLESS response")?;
+    copy_bidirectional(&mut client, &mut upstream)
+        .await
+        .context("relay VLESS traffic")?;
+    Ok(())
+}
+
+async fn read_vless_target(
+    stream: &mut TcpStream,
+    expected_uuid: &[u8; 16],
+) -> Result<(VlessTarget, u16)> {
+    let mut version = [0u8; 1];
+    stream.read_exact(&mut version).await?;
+    if version[0] != 0 {
+        bail!("unsupported VLESS version");
+    }
+    let mut uuid = [0u8; 16];
+    stream.read_exact(&mut uuid).await?;
+    if !constant_time_eq(&uuid, expected_uuid) {
+        bail!("invalid VLESS UUID");
+    }
+    let mut addon_length = [0u8; 1];
+    stream.read_exact(&mut addon_length).await?;
+    if addon_length[0] > 0 {
+        let mut addons = vec![0u8; usize::from(addon_length[0])];
+        stream.read_exact(&mut addons).await?;
+    }
+    let mut command = [0u8; 1];
+    stream.read_exact(&mut command).await?;
+    if command[0] != 1 {
+        bail!("only VLESS TCP commands are supported");
+    }
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port).await?;
+    let target_port = u16::from_be_bytes(port);
+    let mut address_type = [0u8; 1];
+    stream.read_exact(&mut address_type).await?;
+    let target = match address_type[0] {
+        1 => {
+            let mut address = [0u8; 4];
+            stream.read_exact(&mut address).await?;
+            VlessTarget::Ipv4(address)
+        }
+        2 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            let mut address = vec![0u8; usize::from(length[0])];
+            stream.read_exact(&mut address).await?;
+            VlessTarget::Domain(address)
+        }
+        3 => {
+            let mut address = [0u8; 16];
+            stream.read_exact(&mut address).await?;
+            VlessTarget::Ipv6(address)
+        }
+        _ => bail!("unsupported VLESS address type"),
+    };
+    Ok((target, target_port))
+}
+
+async fn socks5_connect(
+    mut stream: TcpStream,
+    target: &VlessTarget,
+    port: u16,
+    credentials: Option<&Credentials>,
+) -> Result<TcpStream> {
+    if let Some(credentials) = credentials {
+        stream.write_all(&[5, 1, 2]).await?;
+        let mut method = [0u8; 2];
+        stream.read_exact(&mut method).await?;
+        if method != [5, 2] {
+            bail!("tunnel SOCKS5 did not accept username/password auth");
+        }
+        let mut auth = vec![1u8, credentials.username.len() as u8];
+        auth.extend_from_slice(&credentials.username);
+        auth.push(credentials.password.len() as u8);
+        auth.extend_from_slice(&credentials.password);
+        stream.write_all(&auth).await?;
+        let mut response = [0u8; 2];
+        stream.read_exact(&mut response).await?;
+        if response[1] != 0 {
+            bail!("tunnel SOCKS5 authentication failed");
+        }
+    } else {
+        stream.write_all(&[5, 1, 0]).await?;
+        let mut method = [0u8; 2];
+        stream.read_exact(&mut method).await?;
+        if method != [5, 0] {
+            bail!("tunnel SOCKS5 did not accept no-auth");
+        }
+    }
+
+    stream.write_all(&target.socks_request(port)).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    if head[0] != 5 || head[1] != 0 {
+        bail!("tunnel SOCKS5 CONNECT failed with status {}", head[1]);
+    }
+    let extra = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            usize::from(length[0])
+        }
+        _ => bail!("tunnel SOCKS5 returned an unsupported address type"),
+    };
+    let mut discard = vec![0u8; extra + 2];
+    stream.read_exact(&mut discard).await?;
+    Ok(stream)
+}
+
 async fn gateway_endpoint(state: &AppState, node_id: &str) -> Option<SocketAddr> {
     if let Some(endpoint) = wait_for_node_endpoint(state, node_id, 2).await {
         return Some(endpoint);
@@ -1390,6 +1686,89 @@ async fn clash_subscription(
             body.push_str(&format!("      - {}\n", yaml_string(name)));
         }
         body.push_str("rules:\n  - \"MATCH,住宅节点\"\n");
+    }
+    let mut response = body.into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/yaml; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn vless_port(socks_port: u16) -> Option<u16> {
+    let offset = socks_port.checked_sub(GATEWAY_PORT_START)?;
+    (offset < GATEWAY_PORT_COUNT).then(|| VLESS_PORT_START + offset)
+}
+
+fn share_vless_uri(port: u16, node: &NodeRow, host: &str, uuid: &str) -> String {
+    let name = format!("{}-{}", node.meta.country_short, node.meta.ip);
+    format!(
+        "vless://{uuid}@{}:{port}?encryption=none&security=none&type=tcp&headerType=none#{}",
+        uri_host(host),
+        share_fragment(&name)
+    )
+}
+
+async fn vless_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let rows = residential_share_rows(&state).await?;
+    let host = advertised_host(&headers);
+    let body = rows
+        .iter()
+        .filter_map(|(node, _, socks_port)| {
+            let vless_port = vless_port(*socks_port)?;
+            Some(share_vless_uri(vless_port, node, &host, &state.vless.text))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let encoded = BASE64_STANDARD.encode(body);
+    let mut response = encoded.into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn clash_vless_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let rows = residential_share_rows(&state).await?;
+    let host = advertised_host(&headers);
+    let mut body = if rows.is_empty() {
+        String::from("proxies: []\n")
+    } else {
+        String::from("proxies:\n")
+    };
+    let mut names = Vec::new();
+    for (node, _, socks_port) in &rows {
+        let Some(port) = vless_port(*socks_port) else {
+            continue;
+        };
+        let name = format!("VLESS-{}-{}", node.meta.country_short, node.meta.ip);
+        body.push_str(&format!(
+            "  - name: {}\n    type: vless\n    server: {}\n    port: {port}\n    uuid: {}\n    network: tcp\n    tls: false\n    udp: false\n",
+            yaml_string(&name),
+            yaml_string(&host),
+            yaml_string(&state.vless.text)
+        ));
+        names.push(name);
+    }
+    if !names.is_empty() {
+        body.push_str("proxy-groups:\n  - name: \"VLESS 住宅\"\n    type: select\n    proxies:\n");
+        for name in &names {
+            body.push_str(&format!("      - {}\n", yaml_string(name)));
+        }
+        body.push_str("rules:\n  - \"MATCH,VLESS 住宅\"\n");
     }
     let mut response = body.into_response();
     response.headers_mut().insert(
@@ -2906,6 +3285,16 @@ fn now_unix() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_vless_uuid_and_maps_ports() {
+        let config = VlessConfig::parse("fd9ea966-1804-493f-9103-ab34e8bb7eaf").unwrap();
+        assert_eq!(config.text.as_ref(), "fd9ea966-1804-493f-9103-ab34e8bb7eaf");
+        assert!(VlessConfig::parse("not-a-uuid").is_err());
+        assert_eq!(vless_port(31_000), Some(32_000));
+        assert_eq!(vless_port(31_253), Some(32_253));
+        assert_eq!(vless_port(30_999), None);
+    }
 
     #[test]
     fn derives_subscription_host_from_request() {

@@ -1,12 +1,12 @@
 # vpngate-socks
 
-把 VPN Gate 公共住宅节点变成本地按需 SOCKS5 网关的服务。**M1/M2/M3 与住宅网关（M4）已完成**。
+把 VPN Gate 公共住宅节点变成本地按需 SOCKS5 网关的服务。**M1/M2/M3 与住宅网关（M4，含 VLESS）已完成**。
 
 - **M0**：抓取 VPN Gate API、解析 CSV 和每节点内嵌的 OpenVPN 配置、SQLite 缓存、过滤/排序 CLI。
 - **M1**：`tunnel up` 在 netns 内启动 openvpn + SOCKS5 agent，暴露 `127.0.0.1:2000N` 和直连 `10.200.N.2:1080`；kill switch、pushed DNS、SIGINT/SIGTERM 清理。
 - **M2**：`serve` 已支持 `/healthz`、`/metrics`、`/v1/nodes`、`/v1/tunnels` create/list/delete/logs、slot/relay 池（可配置至 254）、TTL 自动回收、健康探测/自动换节点、LRU 淘汰、启动对账，并带 systemd 单元；8 并发已实测，EWMA 节点评分已实现并单测。
 - **M3**：SOCKS5 UDP ASSOCIATE（IPv4）、RFC1929、动态 PAC、节点预热、指标面板、告警、多实例隔离和可选 HTTP API bearer token 认证已实现。SOCKS5 认证通过 0600/0640 credentials 文件启用；API token 通过 `--api-token-file`/`VPNGATE_SOCKS_API_TOKEN_FILE` 启用；PAC 按域名后缀映射到 running 隧道端口；prewarm 在启动后预热 top 国家；`/v1/alerts` 记录健康、容量和出口 IP mismatch 事件；每个实例使用独立 slot 区间和运行目录。
-- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个 SOCKS 端口（`31000..31253`；绑定地址跟随 `--listen`），订阅或导入本身不建隧道，客户端选择并连接某个端口时才启动对应隧道；取消 8 个上限，物理上限为 254 个 slot。支持 v2rayN Base64 聚合订阅、Clash YAML 订阅和单节点 SOCKS 分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
+- **M4（住宅网关）**：启动时抓取全量节点，后台默认 6 个并发（可配置）、经真实隧道访问 ippure 做住宅检测，只保留住宅 IP；每个住宅节点映射一个 SOCKS 端口（`31000..31253`）和可选的 VLESS 端口（`32000..32253`；绑定地址跟随 `--listen`），订阅或导入本身不建隧道，客户端选择并连接某个端口时才启动对应隧道；取消 8 个上限，物理上限为 254 个 slot。支持 v2rayN/Clash 的 SOCKS 订阅、VLESS 订阅和单节点分享链接；启动扫描 + 每 24 小时自动扫描，面板可手动触发。新面板只展示住宅节点池、扫描状态、延迟排序和订阅复制。
 
 ## 状态
 
@@ -105,7 +105,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 
 打开 `http://<服务器IP>:8080/dashboard` 可看扫描进度、住宅表、延迟排序和订阅复制。订阅不建隧道；客户端选择并连接某个 `310xx` 端口时才建立对应隧道，最多 254 个物理 slot；扫描期间或旧节点失效时端口可能暂时不可用。
 
-> 当前 systemd 单元监听 `0.0.0.0:8080`，网关端口也绑定 `0.0.0.0`。订阅链接使用请求的 Host（浏览器访问服务器 IP/域名时即服务器地址）。这些端口是无认证 SOCKS，必须用防火墙/安全组限制来源；不要把 31000–31253 直接暴露给不可信网络。若只允许本机访问，改回 `--listen 127.0.0.1:8080`。
+> 当前 systemd 单元监听 `0.0.0.0:8080`，SOCKS/VLESS 网关端口也绑定 `0.0.0.0`。订阅链接使用请求的 Host（浏览器访问服务器 IP/域名时即服务器地址）。这些端口没有认证；VLESS 仅靠 UUID、无 TLS，必须用防火墙/安全组限制来源；不要把 31000–31253 直接暴露给不可信网络。若只允许本机访问，改回 `--listen 127.0.0.1:8080`。
 
 ## CLI
 
@@ -161,6 +161,7 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 | `--instance NAME` | 实例名，默认 `default`；非默认实例独立运行目录/对账 |
 | `--slot-base N` | 本实例第一个全局 slot，默认 1；各实例区间必须不重叠 |
 | `--api-token-file PATH` | 可选 HTTP API bearer token 文件；也可用 `VPNGATE_SOCKS_API_TOKEN_FILE` |
+| `--vless-uuid UUID` | VLESS TCP 网关 UUID；也可用 `VPNGATE_SOCKS_VLESS_UUID`；未设置时启动时随机生成 |
 
 已实现端点：
 
@@ -179,6 +180,8 @@ curl -sS http://127.0.0.1:8080/v1/subscription | base64 -d | head
 | `POST /v1/scan/concurrency` | 设置扫描并发数，body `{"value":1..8}`；下一轮扫描生效 |
 | `GET /v1/subscription` | 全部住宅节点的 Base64 SOCKS 聚合订阅（v2rayN 可直接导入） |
 | `GET /v1/subscription/clash` | 全部住宅节点的 Clash YAML 订阅（proxies + select 组 + MATCH 规则） |
+| `GET /v1/subscription/vless` | VLESS TCP 的 Base64 聚合订阅（端口 32000..32253） |
+| `GET /v1/subscription/clash-vless` | VLESS TCP 的 Clash YAML 订阅 |
 | `GET /v1/nodes/{id}/subscription` | 单节点 SOCKS 分享链接（`text/plain`） |
 | `GET /v1/nodes/{id}/latency` | 到节点 IP:端口的 TCP 连接耗时（返回 `latency_ms` 或 `error`） |
 | `GET /v1/vpngate/latency` | 本服务器到 VPN Gate API 的 HTTPS 首字节耗时（含 DNS/TCP/TLS） |
@@ -307,7 +310,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-当前 61 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护、住宅检测表与稳定网关端口分配。住宅扫描和按需网关已做真实链路验证：`/v1/residential` 返回 34 个住宅节点，端口 31022 首次连接约 9 秒建立隧道并返回 `isResidential=true`，订阅 Base64 可解码，鉴权接口 401/200 正常。
+当前 62 个测试，覆盖 CSV 装饰行/引号/CRLF、配置白名单、SQLite 原子替换、SOCKS5 CONNECT/UDP ASSOCIATE/RFC1929/错误码、TCP/UDP relay、PAC 域名匹配/fail-closed、告警 ring、EWMA 评分、API token 常量时间比较、流量计数/重置、`/proc/net/dev` 解析、多实例 slot 区间/运行目录、netns 地址规划、slot/TTL/黑名单/LRU 校验、日志 ring、DNS 解析、schema 版本保护、住宅检测表与稳定网关端口分配。住宅扫描和按需网关已做真实链路验证：`/v1/residential` 返回 34 个住宅节点，端口 31022 首次连接约 9 秒建立隧道并返回 `isResidential=true`，订阅 Base64 可解码，鉴权接口 401/200 正常。
 
 ## 文档
 

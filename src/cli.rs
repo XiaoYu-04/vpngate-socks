@@ -101,6 +101,10 @@ pub enum Command {
         /// Optional bearer token file for /v1 API authentication
         #[arg(long, env = "VPNGATE_SOCKS_API_TOKEN_FILE", value_name = "PATH")]
         api_token_file: Option<PathBuf>,
+
+        /// Optional UUID for the VLESS TCP gateway; generated when omitted
+        #[arg(long, env = "VPNGATE_SOCKS_VLESS_UUID", value_name = "UUID")]
+        vless_uuid: Option<String>,
     },
 
     /// Create a foreground VPN tunnel and local SOCKS5 endpoint
